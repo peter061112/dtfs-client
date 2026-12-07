@@ -1,0 +1,26 @@
+{{- $mode := include "dtfs-csi.mode" . -}}
+{{- range $sc := .Values.storageClasses }}
+{{- $drv := $sc.driver | default "fuse" }}
+{{- if or (eq $mode "both") (eq $mode $drv) }}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ $sc.name }}
+  labels:
+    {{- include "dtfs-csi.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: storageclass
+    dtfs.io/driver: {{ $drv | quote }}
+provisioner: {{ $.Values.driver.name }}
+reclaimPolicy: {{ $sc.reclaimPolicy | default "Delete" }}
+volumeBindingMode: {{ $sc.volumeBindingMode | default "Immediate" }}
+allowVolumeExpansion: {{ if hasKey $sc "allowVolumeExpansion" }}{{ $sc.allowVolumeExpansion }}{{ else }}true{{ end }}
+parameters:
+  driver: {{ $drv | quote }}
+  shared_mount: {{ ($sc.sharedMount | default "true") | quote }}
+  mount_key: {{ ($sc.mountKey | default $sc.name) | quote }}
+  {{- range $k, $v := $sc.parameters }}
+  {{ $k }}: {{ $v | quote }}
+  {{- end }}
+{{- end }}
+{{- end }}

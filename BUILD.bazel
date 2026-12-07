@@ -1,0 +1,81 @@
+load("//bazel:cargo.bzl", "cargo_binary", "cargo_test")
+load("//bazel:kernel.bzl", "kernel_module")
+
+filegroup(
+    name = "rust_sources",
+    srcs = glob([
+        "crates/**/*.rs",
+        "crates/**/Cargo.toml",
+        "crates/**/*.proto",
+        "crates/**/LICENSE",
+        "proto/**/*.proto",
+        "include/**/*.h",
+        "third_party/h2/src/**/*.rs",
+        "third_party/h2/Cargo.toml",
+        "third_party/h2/LICENSE",
+    ]) + [
+        "Cargo.toml",
+        "Cargo.lock",
+        "usage.md",
+    ],
+)
+
+[
+    cargo_binary(
+        name = binary,
+        package = package,
+        binary = binary,
+        manifest = "Cargo.toml",
+        srcs = [":rust_sources"],
+        cargo = "@dtfs_rust//:bin/cargo",
+        rustc = "@dtfs_rust//:bin/rustc",
+        toolchain = ["@dtfs_rust//:toolchain"],
+        vendor = ["@dtfs_vendor//:sources"],
+    )
+    for package, binary in [
+        ("dtfs-clientd", "dtfs-clientd"),
+        ("dtfs-cli", "dtfs"),
+        ("dtfs-csi", "dtfs-csi"),
+        ("dtfs-gitcache", "dtfs-gitcached"),
+        ("dtfs-gitcache", "dtfs-git"),
+        ("dtfs-gitworktree", "dtfs-git-worktree"),
+    ]
+]
+
+# Client VFS/TCP & local-transport kernel module (dtfs.ko), statically compiled
+# against the host Linux 6.8+ kbuild tree. Does not load modules or mount any filesystem.
+kernel_module(
+    name = "dtfs-kernel",
+    srcs = [
+        "kernel/dtfs.c",
+        "kernel/dtfs.h",
+        "kernel/dtf1_proto.h",
+        "kernel/dtfs_cache_disk.h",
+        "kernel/dtfs_local_transport.h",
+        "kernel/Kbuild",
+        "kernel/Makefile",
+    ],
+)
+
+# Client Rust crate unit checks executed via `bazel test`.
+[
+    cargo_test(
+        name = name,
+        package = package,
+        target_kind = kind,
+        target_name = target_name,
+        manifest = "Cargo.toml",
+        srcs = [":rust_sources"],
+        cargo = "@dtfs_rust//:bin/cargo",
+        rustc = "@dtfs_rust//:bin/rustc",
+        toolchain = ["@dtfs_rust//:toolchain"],
+        vendor = ["@dtfs_vendor//:sources"],
+    )
+    for name, package, kind, target_name in [
+        ("dtfs-proto-types-test", "dtfs-proto-types", "lib", ""),
+        ("dtfs-clientd-test", "dtfs-clientd", "lib", ""),
+        ("dtfs-csi-test", "dtfs-csi", "lib", ""),
+        ("dtfs-gitcache-test", "dtfs-gitcache", "lib", ""),
+        ("dtfs-cli-test", "dtfs-cli", "bin", "dtfs"),
+    ]
+]

@@ -1,0 +1,12 @@
+[package]
+name = "dtfs-gitworktree"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+
+[[bin]]
+name = "dtfs-git-worktree"
+path = "src/main.rs"
+
+[dependencies]
+libc = "=0.2.172"

@@ -1,0 +1,27 @@
+[package]
+name = "dtfs-fuse"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+dtfs-proto-types = { path = "../proto-types" }
+dtfs-client = { path = "../client" }
+dtfs-clientd = { path = "../clientd" }
+fuser = { version = "=0.14.0", default-features = false, features = ["abi-7-31", "libfuse"] }
+libc = "=0.2.172"
+# Directory-snapshot records for the metadata second tier (UC-033 A9); the
+# same pinned versions the rest of the workspace uses.
+serde = { version = "=1.0.219", features = ["derive"] }
+serde_json = "=1.0.140"
+# Local-first snapshot overlay chunks are content addressed (SHA-256) and
+# uploaded through the JSON RPC surface (base64), same pins as server/client.
+sha2 = "=0.10.8"
+base64 = "=0.22.1"
+hex = "=0.4.3"
+tokio = { version = "=1.44.2", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal", "fs"] }
+bytes = "=1.12.1"
+reqwest = { version = "=0.11.27", default-features = false, features = ["rustls-tls", "json"] }
+
+[dev-dependencies]
+tonic = "=0.11.0"
+tokio-stream = { version = "=0.1.17", features = ["net"] }

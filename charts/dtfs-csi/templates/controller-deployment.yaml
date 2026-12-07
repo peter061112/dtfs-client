@@ -1,0 +1,166 @@
+{{- if .Values.controller.enabled }}
+{{- $fullname := include "dtfs-csi.fullname" . -}}
+{{- $controllerImage := include "dtfs-csi.controllerImage" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dtfs-csi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  replicas: {{ .Values.controller.replicas | default 1 }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "dtfs-csi.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: controller
+  template:
+    metadata:
+      labels:
+        {{- include "dtfs-csi.labels" . | nindent 8 }}
+        app.kubernetes.io/component: controller
+    spec:
+      serviceAccountName: {{ include "dtfs-csi.serviceAccountName" . }}
+      {{- with .Values.controller.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.controller.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controller.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: dtfs-csi
+          image: {{ $controllerImage }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command:
+            - /opt/dtfs/bin/dtfs-csi
+          args:
+            - --plugin-socket
+            - /csi/csi.sock
+            - --driver-name
+            - {{ .Values.driver.name }}
+          env:
+            - name: DTFS_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: DTFS_CSI_DRIVER_NAME
+              value: {{ .Values.driver.name | quote }}
+            - name: DTFS_ENABLED_DRIVERS
+              value: {{ include "dtfs-csi.enabledDriversController" . | quote }}
+            - name: DTFS_CSI_SOCKET
+              value: /csi/csi.sock
+            - name: DTFS_CSI_STATE
+              value: {{ .Values.controller.stateDir }}/registry.json
+            - name: DTFS_ENDPOINT
+              value: {{ required "server.endpoint is required" .Values.server.endpoint | quote }}
+            - name: DTFS_TOKEN_FILE
+              value: {{ .Values.server.tokenFile | quote }}
+            - name: DTFS_CLIENT_BINARY
+              value: /opt/dtfs/bin/dtfs
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test -S /csi/csi.sock
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.controller.resources | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: {{ .Values.controller.stateDir }}
+            - name: socket-dir
+              mountPath: /csi
+            {{- if .Values.server.tokenSecret.name }}
+            - name: dtfs-rpc-token
+              mountPath: {{ .Values.server.tokenFile }}
+              subPath: token
+              readOnly: true
+            {{- end }}
+        {{- if .Values.controller.provisionerEnabled }}
+        - name: csi-provisioner
+          image: {{ .Values.images.provisioner }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --timeout=60s
+            - --v=4
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        {{- end }}
+        {{- if .Values.controller.resizerEnabled }}
+        - name: csi-resizer
+          image: {{ .Values.images.resizer }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --timeout=60s
+            - --v=4
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        {{- end }}
+        {{- if .Values.controller.snapshotterEnabled }}
+        - name: csi-snapshotter
+          image: {{ .Values.images.snapshotter }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --timeout=60s
+            - --v=4
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        {{- end }}
+      volumes:
+        - name: state
+          {{- if .Values.controller.useHostPathState }}
+          hostPath:
+            path: {{ .Values.controller.stateDir }}
+            type: DirectoryOrCreate
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: socket-dir
+          emptyDir: {}
+        {{- if .Values.server.tokenSecret.name }}
+        - name: dtfs-rpc-token
+          secret:
+            secretName: {{ .Values.server.tokenSecret.name }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.server.tokenSecret.key }}
+                path: token
+        {{- end }}
+{{- end }}

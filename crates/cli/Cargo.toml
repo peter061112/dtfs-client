@@ -1,0 +1,22 @@
+[package]
+name = "dtfs-cli"
+version.workspace = true
+edition = "2021"
+
+[[bin]]
+name = "dtfs"
+path = "src/main.rs"
+
+[features]
+default = ["fuse"]
+fuse = ["dep:dtfs-fuse"]
+
+[dependencies]
+dtfs-client = { path = "../client" }
+dtfs-clientd = { path = "../clientd" }
+dtfs-fuse = { path = "../fuse", optional = true }
+serde_json = "=1.0.140"
+libc = "=0.2.172"
+sha2 = "=0.10.8"
+base64 = "=0.22.1"
+hex = "=0.4.3"

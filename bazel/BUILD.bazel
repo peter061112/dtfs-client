@@ -1,0 +1,5 @@
+exports_files([
+    "cargo-build.sh",
+    "cargo-test.sh",
+    "kernel-build.sh",
+])

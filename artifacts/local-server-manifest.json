@@ -1,0 +1,31 @@
+{
+  "schema": "dtfs.local-server-artifacts/v1",
+  "version": "0.3.0-dev",
+  "status": "pending-v0.3.0-release",
+  "description": "Release manifest for prebuilt, stripped, zero-network single-node DTFS local server artifacts consumed by dtfs-client all-in-one mode.",
+  "artifacts": {
+    "userspace_cdylib": {
+      "filename": "libdtfs_local_server.so",
+      "abi_header": "include/dtfs_local_server.h",
+      "abi_version": "0x00030000",
+      "arch": "x86_64-unknown-linux-gnu",
+      "strip_policy": "strip --strip-all --remove-section=.comment",
+      "export_whitelist": "dtfs_local_*",
+      "network_listeners": 0,
+      "sha256": null,
+      "download_url": null
+    },
+    "kernel_module": {
+      "filename": "dtfs_srv_local.ko",
+      "abi_header": "kernel/dtfs_local_transport.h",
+      "abi_version": "0x00030001",
+      "arch": "x86_64",
+      "target_kernel": "6.8.0-124-generic",
+      "strip_policy": "strip --strip-debug --remove-section=.comment",
+      "sole_exported_symbol": "dtfs_local_transport_ops_v1",
+      "network_socket_imports": 0,
+      "sha256": null,
+      "download_url": null
+    }
+  }
+}

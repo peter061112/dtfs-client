@@ -1,0 +1,15 @@
+DTFS v0.2.1 CSI Driver deployed!
+  Release:      {{ .Release.Name }} (namespace {{ .Release.Namespace }})
+  Driver Name:  {{ .Values.driver.name }}
+  Driver Mode:  {{ include "dtfs-csi.mode" . }}
+  Shared Root:  {{ .Values.node.sharedMountRoot }}
+  Cache Root:   {{ .Values.node.defaultCacheRoot }}
+
+Enabled driver image(s):
+{{- $mode := include "dtfs-csi.mode" . }}
+{{- if or (eq $mode "kernel") (eq $mode "both") }}
+  - kernel: {{ include "dtfs-csi.kernelImage" . }}
+{{- end }}
+{{- if or (eq $mode "fuse") (eq $mode "both") }}
+  - fuse:   {{ include "dtfs-csi.fuseImage" . }}
+{{- end }}

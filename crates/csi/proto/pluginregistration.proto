@@ -1,0 +1,32 @@
+// Kubernetes kubelet plugin registration v1 (pluginregistration.proto).
+// Served over the UDS under /var/lib/kubelet/plugins_registry so kubelet can
+// discover the CSI endpoint without a node-driver-registrar sidecar.
+syntax = "proto3";
+
+package pluginregistration;
+
+service Registration {
+  rpc GetInfo(InfoRequest) returns (InfoResponse) {}
+  rpc NotifyRegistrationStatus(RegistrationStatus)
+      returns (RegistrationStatusResponse) {}
+}
+
+message InfoRequest {}
+
+// kubelet's pluginregistration schema has four fields; the first one is the
+// plugin *handler type* used for dispatch. Verified against a working CDS
+// registration socket: 0a 09 "CSIPlugin" 12 0d "<driver>" 1a .. "<endpoint>"
+// 22 .. "<version>".
+message InfoResponse {
+  string type = 1;              // plugin type: "CSIPlugin"
+  string name = 2;              // CSI driver name
+  string endpoint = 3;          // plugin socket host path
+  repeated string versions = 4; // supported versions, e.g. ["v1"]
+}
+
+message RegistrationStatus {
+  bool plugin_registered = 1;
+  string error = 2;
+}
+
+message RegistrationStatusResponse {}

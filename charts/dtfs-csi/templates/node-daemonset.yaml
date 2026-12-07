@@ -1,0 +1,347 @@
+{{- if .Values.node.enabled }}
+{{- $fullname := include "dtfs-csi.fullname" . -}}
+{{- $mode := include "dtfs-csi.mode" . -}}
+{{- $kubelet := .Values.node.kubeletRoot -}}
+{{- $driver := .Values.driver.name -}}
+{{- $useHostNet := ne $mode "fuse" -}}
+{{- if hasKey .Values.node "hostNetwork" -}}
+{{- $useHostNet = .Values.node.hostNetwork -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $fullname }}-node
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dtfs-csi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+    dtfs.io/driver-mode: {{ $mode | quote }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "dtfs-csi.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: node
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "dtfs-csi.labels" . | nindent 8 }}
+        app.kubernetes.io/component: node
+        dtfs.io/driver-mode: {{ $mode | quote }}
+    spec:
+      serviceAccountName: {{ include "dtfs-csi.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- if $useHostNet }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      {{- with .Values.node.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      nodeSelector:
+        {{- include "dtfs-csi.nodeSelector" . | nindent 8 }}
+      {{- with .Values.node.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        {{- if or (eq $mode "kernel") (eq $mode "both") }}
+        - name: csi-kernel
+          image: {{ include "dtfs-csi.kernelImage" . }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command:
+            - /opt/dtfs/bin/dtfs-csi
+          args:
+            - --registration-socket
+            - /registration/{{ $driver }}-reg.sock
+            - --plugin-socket
+            - {{ $kubelet }}/plugins/{{ $driver }}/csi.sock
+            - --driver-name
+            - {{ $driver }}
+          env:
+            - name: DTFS_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: DTFS_CSI_DRIVER_NAME
+              value: {{ $driver | quote }}
+            - name: DTFS_ENABLED_DRIVERS
+              value: "kernel"
+            {{- if eq $mode "both" }}
+            - name: DTFS_FUSE_DELEGATE_SOCKET
+              value: /var/run/dtfs-csi-internal/fuse-node.sock
+            {{- end }}
+            - name: DTFS_CSI_SOCKET
+              value: {{ $kubelet }}/plugins/{{ $driver }}/csi.sock
+            - name: DTFS_CSI_STATE
+              value: {{ .Values.node.stateDir }}/kernel-registry.json
+            - name: DTFS_CSI_SHARED_MOUNT_ROOT
+              value: {{ .Values.node.sharedMountRoot | quote }}
+            - name: DTFS_CSI_DEFAULT_CACHE_ROOT
+              value: {{ .Values.node.defaultCacheRoot | quote }}
+            - name: DTFS_CSI_CGROUP_ROOT
+              value: {{ .Values.node.cgroupRoot | quote }}
+            - name: DTFS_ENDPOINT
+              value: {{ required "server.endpoint is required" .Values.server.endpoint | quote }}
+            - name: DTFS_TOKEN_FILE
+              value: {{ .Values.server.tokenFile | quote }}
+            - name: DTFS_CLIENT_BINARY
+              value: /opt/dtfs/bin/dtfs
+            - name: DTFS_CLIENTD_BINARY
+              value: /opt/dtfs/bin/dtfs-clientd
+            {{- if $useHostNet }}
+            - name: DTFS_CLIENTD_BIND_HOST
+              value: "127.0.0.1"
+            {{- else }}
+            - name: DTFS_CLIENTD_BIND_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- end }}
+            - name: DTFS_KERNEL_SERVER
+              value: {{ required "server.kernelServer is required for kernel/both mode" .Values.server.kernelServer | quote }}
+            {{- if .Values.server.kernelDataServer }}
+            - name: DTFS_KERNEL_DATA_SERVER
+              value: {{ .Values.server.kernelDataServer | quote }}
+            {{- end }}
+            - name: DTFS_KERNEL_GUARD_BINARY
+              value: {{ .Values.server.kernelGuardBinary | quote }}
+            - name: DTFS_KERNEL_NODE_POLICY
+              value: {{ .Values.server.kernelNodePolicy | quote }}
+            - name: DTFS_KERNEL_ALLOWED_PREFIXES
+              value: {{ .Values.server.kernelAllowedPrefixes | quote }}
+            {{- if .Values.server.bosSecret.name }}
+            - name: DTFS_BOS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.bosSecret.name }}
+                  key: {{ .Values.server.bosSecret.accessKeyKey }}
+            - name: DTFS_BOS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.bosSecret.name }}
+                  key: {{ .Values.server.bosSecret.secretKeyKey }}
+            {{- end }}
+          securityContext:
+            privileged: true
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - >-
+                  test -S /registration/{{ $driver }}-reg.sock &&
+                  test -S {{ $kubelet }}/plugins/{{ $driver }}/csi.sock
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.node.resources.kernel | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: {{ .Values.node.stateDir }}
+            - name: registration-dir
+              mountPath: /registration
+            - name: kubelet-plugins
+              mountPath: {{ $kubelet }}/plugins
+              mountPropagation: Bidirectional
+            - name: pods-mount
+              mountPath: {{ $kubelet }}/pods
+              mountPropagation: Bidirectional
+            - name: shared-mounts
+              mountPath: {{ .Values.node.sharedMountRoot }}
+              mountPropagation: Bidirectional
+            {{- if .Values.node.hostCacheMountPath }}
+            - name: host-cache
+              mountPath: {{ .Values.node.hostCacheMountPath }}
+            {{- end }}
+            - name: host-cgroup
+              mountPath: {{ .Values.node.cgroupRoot }}
+            - name: kernel-guard
+              mountPath: /opt/dtfs/kernel
+              readOnly: true
+            {{- if eq $mode "both" }}
+            - name: fuse-delegate-sock
+              mountPath: /var/run/dtfs-csi-internal
+            {{- end }}
+            {{- if .Values.server.tokenSecret.name }}
+            - name: dtfs-rpc-token
+              mountPath: {{ .Values.server.tokenFile }}
+              subPath: token
+              readOnly: true
+            {{- end }}
+        {{- end }}
+        {{- if or (eq $mode "fuse") (eq $mode "both") }}
+        - name: csi-fuse
+          image: {{ include "dtfs-csi.fuseImage" . }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command:
+            - /opt/dtfs/bin/dtfs-csi
+          args:
+            {{- if eq $mode "fuse" }}
+            - --registration-socket
+            - /registration/{{ $driver }}-reg.sock
+            - --plugin-socket
+            - {{ $kubelet }}/plugins/{{ $driver }}/csi.sock
+            {{- else }}
+            - --plugin-socket
+            - /var/run/dtfs-csi-internal/fuse-node.sock
+            {{- end }}
+            - --driver-name
+            - {{ $driver }}
+          env:
+            - name: DTFS_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: DTFS_CSI_DRIVER_NAME
+              value: {{ $driver | quote }}
+            - name: DTFS_ENABLED_DRIVERS
+              value: "fuse"
+            - name: DTFS_CSI_SOCKET
+              {{- if eq $mode "fuse" }}
+              value: {{ $kubelet }}/plugins/{{ $driver }}/csi.sock
+              {{- else }}
+              value: /var/run/dtfs-csi-internal/fuse-node.sock
+              {{- end }}
+            - name: DTFS_CSI_STATE
+              value: {{ .Values.node.stateDir }}/fuse-registry.json
+            - name: DTFS_CSI_SHARED_MOUNT_ROOT
+              value: {{ .Values.node.sharedMountRoot | quote }}
+            - name: DTFS_CSI_DEFAULT_CACHE_ROOT
+              value: {{ .Values.node.defaultCacheRoot | quote }}
+            - name: DTFS_CSI_CGROUP_ROOT
+              value: {{ .Values.node.cgroupRoot | quote }}
+            - name: DTFS_ENDPOINT
+              value: {{ required "server.endpoint is required" .Values.server.endpoint | quote }}
+            {{- if .Values.server.fuseRpcEndpoint }}
+            - name: DTFS_FUSE_RPC_ENDPOINT
+              value: {{ .Values.server.fuseRpcEndpoint | quote }}
+            {{- end }}
+            - name: DTFS_TOKEN_FILE
+              value: {{ .Values.server.tokenFile | quote }}
+            - name: DTFS_CLIENT_BINARY
+              value: /opt/dtfs/bin/dtfs
+            {{- if .Values.server.bosSecret.name }}
+            - name: DTFS_BOS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.bosSecret.name }}
+                  key: {{ .Values.server.bosSecret.accessKeyKey }}
+            - name: DTFS_BOS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.bosSecret.name }}
+                  key: {{ .Values.server.bosSecret.secretKeyKey }}
+            {{- end }}
+          securityContext:
+            privileged: true
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                {{- if eq $mode "fuse" }}
+                - >-
+                  test -S /registration/{{ $driver }}-reg.sock &&
+                  test -S {{ $kubelet }}/plugins/{{ $driver }}/csi.sock
+                {{- else }}
+                - test -S /var/run/dtfs-csi-internal/fuse-node.sock
+                {{- end }}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.node.resources.fuse | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: {{ .Values.node.stateDir }}
+            {{- if eq $mode "fuse" }}
+            - name: registration-dir
+              mountPath: /registration
+            {{- else }}
+            - name: fuse-delegate-sock
+              mountPath: /var/run/dtfs-csi-internal
+            {{- end }}
+            - name: kubelet-plugins
+              mountPath: {{ $kubelet }}/plugins
+              mountPropagation: Bidirectional
+            - name: pods-mount
+              mountPath: {{ $kubelet }}/pods
+              mountPropagation: Bidirectional
+            - name: shared-mounts
+              mountPath: {{ .Values.node.sharedMountRoot }}
+              mountPropagation: Bidirectional
+            {{- if .Values.node.hostCacheMountPath }}
+            - name: host-cache
+              mountPath: {{ .Values.node.hostCacheMountPath }}
+            {{- end }}
+            - name: host-cgroup
+              mountPath: {{ .Values.node.cgroupRoot }}
+            - name: fuse-device
+              mountPath: /dev/fuse
+            {{- if .Values.server.tokenSecret.name }}
+            - name: dtfs-rpc-token
+              mountPath: {{ .Values.server.tokenFile }}
+              subPath: token
+              readOnly: true
+            {{- end }}
+        {{- end }}
+      volumes:
+        - name: state
+          hostPath:
+            path: {{ .Values.node.stateDir }}
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: {{ $kubelet }}/plugins_registry
+            type: DirectoryOrCreate
+        - name: kubelet-plugins
+          hostPath:
+            path: {{ $kubelet }}/plugins
+            type: DirectoryOrCreate
+        - name: pods-mount
+          hostPath:
+            path: {{ $kubelet }}/pods
+            type: DirectoryOrCreate
+        - name: shared-mounts
+          hostPath:
+            path: {{ .Values.node.sharedMountRoot }}
+            type: DirectoryOrCreate
+        {{- if .Values.node.hostCacheMountPath }}
+        - name: host-cache
+          hostPath:
+            path: {{ .Values.node.hostCacheMountPath }}
+            type: DirectoryOrCreate
+        {{- end }}
+        - name: host-cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        {{- if or (eq $mode "kernel") (eq $mode "both") }}
+        - name: kernel-guard
+          hostPath:
+            path: /opt/dtfs/kernel
+            type: Directory
+        {{- end }}
+        {{- if or (eq $mode "fuse") (eq $mode "both") }}
+        - name: fuse-device
+          hostPath:
+            path: /dev/fuse
+            type: CharDevice
+        {{- end }}
+        {{- if eq $mode "both" }}
+        - name: fuse-delegate-sock
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.server.tokenSecret.name }}
+        - name: dtfs-rpc-token
+          secret:
+            secretName: {{ .Values.server.tokenSecret.name }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.server.tokenSecret.key }}
+                path: token
+        {{- end }}
+{{- end }}

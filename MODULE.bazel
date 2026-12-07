@@ -1,0 +1,10 @@
+module(
+    name = "dtfs_client",
+    version = "0.3.0-dev",
+)
+
+rust_toolchain = use_extension("//bazel:rust_toolchain.bzl", "rust_toolchain")
+use_repo(rust_toolchain, "dtfs_rust")
+
+cargo_vendor = use_extension("//bazel:cargo_vendor.bzl", "cargo_vendor")
+use_repo(cargo_vendor, "dtfs_vendor")

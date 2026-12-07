@@ -1,0 +1,17 @@
+{{- if .Values.volumeSnapshotClass.create }}
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: {{ .Values.volumeSnapshotClass.name | default (printf "%s-snap" (include "dtfs-csi.fullname" .)) }}
+  labels:
+    {{- include "dtfs-csi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: snapshotclass
+driver: {{ .Values.driver.name }}
+deletionPolicy: {{ .Values.volumeSnapshotClass.deletionPolicy | default "Delete" }}
+{{- with .Values.volumeSnapshotClass.parameters }}
+parameters:
+  {{- range $k, $v := . }}
+  {{ $k }}: {{ $v | quote }}
+  {{- end }}
+{{- end }}
+{{- end }}

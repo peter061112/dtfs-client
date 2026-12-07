@@ -1,0 +1,13 @@
+# DTFS Bazel configuration.
+#
+# Use SHA-256 digests and read the lazy `user.sha256` extended attribute when
+# running Bazel on a DTFS mount so cold starts skip full-file reads and
+# redundant JVM SHA-256 recomputation.
+startup --digest_function=SHA256
+startup --unix_digest_hash_attribute_name=user.sha256
+
+build --spawn_strategy=sandboxed
+build --action_env=CARGO_NET_OFFLINE=true
+
+# Optional local overrides (gitignored), e.g. custom --downloader_config or remote cache.
+try-import %workspace%/.bazelrc.local

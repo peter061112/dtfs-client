@@ -1,0 +1,11 @@
+[Unit]
+Description=Run DTFS git cache auth-sync every 180s (revocation within one period)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=180s
+AccuracySec=10s
+Unit=dtfs-gitcached-authsync.service
+
+[Install]
+WantedBy=timers.target

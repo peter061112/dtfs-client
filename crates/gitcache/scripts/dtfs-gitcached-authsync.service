@@ -1,0 +1,11 @@
+[Unit]
+Description=DTFS git cache authorization sync (GitLab project members -> local groups)
+Documentation=file:///root/dtfs-gitcache/bin/dtfs-gitcached
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/root/dtfs-gitcache/bin/dtfs-gitcached auth-sync --config /root/dtfs-gitcache/config.json
+# Read-only service credential stays on the cache node at 0600; never argv.
+Nice=10

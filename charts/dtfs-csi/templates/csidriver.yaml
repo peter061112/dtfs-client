@@ -1,0 +1,16 @@
+{{- if .Values.csiDriver.create }}
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: {{ .Values.driver.name }}
+  labels:
+    {{- include "dtfs-csi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: csidriver
+spec:
+  attachRequired: false
+  podInfoOnMount: true
+  fsGroupPolicy: File
+  requiresRepublish: false
+  volumeLifecycleModes:
+    - Persistent
+{{- end }}

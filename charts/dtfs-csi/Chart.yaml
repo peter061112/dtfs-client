@@ -1,0 +1,12 @@
+apiVersion: v2
+name: dtfs-csi
+description: >-
+  DTFS v0.2.1 CSI Driver Helm chart: selective node DaemonSet installation
+  (kernel-only, fuse-only, or both with strict per-driver image isolation),
+  node-wide shared host mount points for IO deduplication, per-mountpoint
+  host cache path, disk cache size, lazy memory cache cap, network rate limit,
+  cgroup v2 CPU limit, connection pool limit, plus s-level snapshots, CoW
+  clones, ReadOnly, and ReadWrite mounts.
+type: application
+version: 0.2.1
+appVersion: "0.2.1"

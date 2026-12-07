@@ -1,0 +1,602 @@
+// DTFS FUSE metadata/control wire protocol (UC-031, user directive 2026-11-11).
+//
+// FROZEN CONTRACT (orchestrator). The FUSE daemon MUST NOT use the JSON RPC
+// transport: metadata and control operations go through this protobuf service
+// over HTTP/2 (multiplexed concurrent RPCs), while file data keeps using the
+// raw binary data endpoints. JSON remains only for admin/CLI/legacy tools.
+//
+// Error model: every reply carries `errno` (0 = success) and `message`; errno
+// values are the Linux errno the client must surface (ENOENT/EBUSY/EAGAIN/...).
+// Transient backpressure (EAGAIN/EBUSY) is retryable at the client; it is
+// never mapped to a page error.
+//
+// Auth: per-RPC `authorization: Bearer <token>` metadata; servers reject with
+// UNAUTHENTICATED before dispatch. Identity = the configured user.
+syntax = "proto3";
+package dtfs.fuse.v1;
+
+message Stat {
+  uint64 ino = 1;
+  uint64 size = 2;
+  uint32 mode = 3;   // permission/special bits; kind supplies the file type
+  uint32 uid = 4;
+  uint32 gid = 5;
+  uint32 nlink = 6;
+  uint32 kind = 7;   // 1 regular, 2 directory, 3 symlink, 4 fifo, 5 socket
+  uint64 rdev = 8;
+  uint64 atime_ns = 9;
+  uint64 mtime_ns = 10;
+  uint64 ctime_ns = 11;
+  uint64 generation = 12;
+  // Additive v1 (Wave 3): xattr presence hint so FUSE v2 can short-circuit
+  // ENODATA getxattr/listxattr without a first-probe RPC on existing inodes.
+  // 0 = unknown (legacy server), 1 = no xattrs present, 2 = has xattrs.
+  uint32 xattr_hint = 13;
+}
+
+message DirEntry {
+  bytes name = 1;
+  Stat stat = 2;
+}
+
+// ---- namespace / metadata ----
+
+message StatRequest {
+  uint64 ino = 1;
+  bool follow = 2;
+}
+message StatReply {
+  int32 errno = 1;
+  string message = 2;
+  Stat stat = 3;
+}
+
+// Additive v1 (2026-11-11 audit): name resolution must be a single RPC.
+// Listing the whole parent directory to resolve one name is forbidden.
+message LookupRequest {
+  uint64 parent = 1;
+  bytes name = 2;
+}
+message LookupReply {
+  int32 errno = 1;
+  string message = 2;
+  Stat stat = 3;
+}
+
+message ListRequest {
+  uint64 ino = 1;
+  uint64 offset = 2;   // directory entry index
+  uint32 max_bytes = 3; // bounded reply
+}
+message ListReply {
+  int32 errno = 1;
+  string message = 2;
+  repeated DirEntry entries = 3;
+}
+
+message CreateOpenRequest {
+  uint64 parent = 1;
+  bytes name = 2;
+  uint32 mode = 3;
+  uint32 flags = 4;
+  uint64 uid = 5;
+  uint64 gid = 6;
+  // A3-26: claim mount id for handle leasing (0 = unclaimed).
+  uint64 mount = 7;
+}
+message CreateOpenReply {
+  int32 errno = 1;
+  string message = 2;
+  Stat stat = 3;
+  uint64 fh = 4;
+  bool created = 5;
+}
+
+message MkdirRequest {
+  uint64 parent = 1;
+  bytes name = 2;
+  uint32 mode = 3;
+  uint64 uid = 4;
+  uint64 gid = 5;
+}
+message MkdirReply {
+  int32 errno = 1;
+  string message = 2;
+  Stat stat = 3;
+}
+
+message MknodRequest {
+  uint64 parent = 1;
+  bytes name = 2;
+  uint32 mode = 3;
+  uint64 rdev = 4;
+  // Additive v1 (Wave 3): optional caller ownership for batched mknod.
+  uint64 uid = 5;
+  uint64 gid = 6;
+  bool set_owner = 7;
+}
+message MknodReply {
+  int32 errno = 1;
+  string message = 2;
+  Stat stat = 3;
+}
+
+message SymlinkRequest {
+  uint64 parent = 1;
+  bytes name = 2;
+  bytes target = 3;
+  // Additive v1 (Wave 3): optional caller ownership for batched symlink.
+  uint64 uid = 4;
+  uint64 gid = 5;
+  bool set_owner = 6;
+}
+message SymlinkReply {
+  int32 errno = 1;
+  string message = 2;
+  Stat stat = 3;
+}
+
+message ReadlinkRequest {
+  uint64 ino = 1;
+}
+message ReadlinkReply {
+  int32 errno = 1;
+  string message = 2;
+  bytes target = 3;
+}
+
+message OpenRequest {
+  uint64 ino = 1;
+  uint32 flags = 2;
+  bool writeback = 3; // daemon requests an internal writeback handle
+  // A3-26: the daemon's claim mount id; the server leases opened handles to
+  // this mount and reclaims them when its claim lapses (0 = unclaimed).
+  uint64 mount = 4;
+}
+message OpenReply {
+  int32 errno = 1;
+  string message = 2;
+  uint64 fh = 3;
+}
+
+message CloseRequest {
+  uint64 fh = 1;
+}
+message CloseReply {
+  int32 errno = 1;
+  string message = 2;
+}
+
+message TruncateRequest {
+  uint64 ino = 1;
+  uint64 size = 2;
+  uint64 fh = 3;
+}
+message TruncateReply {
+  int32 errno = 1;
+  string message = 2;
+  Stat stat = 3;
+}
+
+message SetAttrRequest {
+  uint64 ino = 1;
+  uint64 fh = 2;
+  // bitmask of present fields below
+  uint32 valid = 3;
+  uint32 mode = 4;
+  uint32 uid = 5;
+  uint32 gid = 6;
+  uint64 size = 7;
+  uint64 atime_ns = 8;
+  uint64 mtime_ns = 9;
+}
+message SetAttrReply {
+  int32 errno = 1;
+  string message = 2;
+  Stat stat = 3;
+}
+
+message UnlinkRequest {
+  uint64 parent = 1;
+  bytes name = 2;
+  bool directory = 3; // rmdir
+}
+message UnlinkReply {
+  int32 errno = 1;
+  string message = 2;
+}
+
+message RenameRequest {
+  uint64 old_parent = 1;
+  bytes old_name = 2;
+  uint64 new_parent = 3;
+  bytes new_name = 4;
+  uint32 flags = 5;
+}
+message RenameReply {
+  int32 errno = 1;
+  string message = 2;
+}
+
+message LinkRequest {
+  uint64 ino = 1;
+  uint64 new_parent = 2;
+  bytes new_name = 3;
+}
+message LinkReply {
+  int32 errno = 1;
+  string message = 2;
+  Stat stat = 3;
+}
+
+message FlushRequest {
+  uint64 ino = 1;
+  uint64 fh = 2;
+}
+message FlushReply {
+  int32 errno = 1;
+  string message = 2;
+}
+
+message FsyncRequest {
+  uint64 ino = 1;
+  uint64 fh = 2;
+  bool data_only = 3;
+}
+message FsyncReply {
+  int32 errno = 1;
+  string message = 2;
+}
+
+message FallocateRequest {
+  uint64 ino = 1;
+  uint64 fh = 2;
+  uint64 offset = 3;
+  uint64 length = 4;
+  uint32 mode = 5;
+}
+message FallocateReply {
+  int32 errno = 1;
+  string message = 2;
+}
+
+message LseekRequest {
+  uint64 ino = 1;
+  uint64 fh = 2;
+  uint64 offset = 3;
+  uint32 whence = 4;
+}
+message LseekReply {
+  int32 errno = 1;
+  string message = 2;
+  uint64 offset = 3;
+}
+
+message AccessRequest {
+  uint64 ino = 1;
+  uint32 mask = 2;
+}
+message AccessReply {
+  int32 errno = 1;
+  string message = 2;
+}
+
+message StatFsRequest {}
+message StatFsReply {
+  int32 errno = 1;
+  string message = 2;
+  uint64 blocks = 3;
+  uint64 bfree = 4;
+  uint64 bavail = 5;
+  uint64 files = 6;
+  uint64 ffree = 7;
+  uint32 bsize = 8;
+  uint32 namelen = 9;
+}
+
+// ---- xattr / acl ----
+
+message XattrRequest {
+  uint64 ino = 1;
+  bytes name = 2;
+}
+message XattrReply {
+  int32 errno = 1;
+  string message = 2;
+  bytes value = 3;
+}
+message XattrSetRequest {
+  uint64 ino = 1;
+  bytes name = 2;
+  bytes value = 3;
+  uint32 flags = 4;
+}
+message XattrListReply {
+  int32 errno = 1;
+  string message = 2;
+  repeated bytes names = 3;
+}
+message XattrOpReply {
+  int32 errno = 1;
+  string message = 2;
+}
+
+message AclRequest {
+  uint64 ino = 1;
+}
+message AclSetRequest {
+  uint64 ino = 1;
+  bytes policy_json = 2;
+}
+message AclReply {
+  int32 errno = 1;
+  string message = 2;
+  bytes policy_json = 3;
+}
+
+// ---- snapshots / clone (control paths used by FUSE admin ops) ----
+
+message SnapshotCreateRequest {
+  uint64 root = 1;
+  string name = 2;
+}
+message SnapshotListRequest {}
+message SnapshotListReply {
+  int32 errno = 1;
+  string message = 2;
+  repeated string names = 3;
+}
+message SnapshotDeleteRequest {
+  string name = 1;
+}
+message SnapshotOpReply {
+  int32 errno = 1;
+  string message = 2;
+}
+
+message CloneRequest {
+  uint64 source = 1;
+  uint64 target_parent = 2;
+  bytes target_name = 3;
+}
+message CloneReply {
+  int32 errno = 1;
+  string message = 2;
+  Stat stat = 3;
+}
+
+// ---- local-first snapshot control (prd/snapshot-local-clone.md §4.4) ----
+// The snapshot control plane must survive a data-network cut, so it rides the
+// metadata channel: the daemon issues the same JSON ops the HTTP surface
+// exposes, restricted server-side to the snapshot registry set.
+message AdminRpcRequest {
+  string op = 1;
+  bytes args_json = 2;
+}
+message AdminRpcReply {
+  int32 errno = 1;
+  string message = 2;
+  bytes result_json = 3;
+}
+
+// ---- status / identity ----
+
+message StatusRequest {}
+message StatusReply {
+  int32 errno = 1;
+  string message = 2;
+  bool raw_http_io = 3;
+  bool raw_read_batch = 4;
+  bool raw_write_batch = 5;
+  uint64 generation = 6;
+  bytes extras_json = 7; // forward-compatible detail blob
+}
+
+message WhoAmIRequest {}
+message WhoAmIReply {
+  int32 errno = 1;
+  string message = 2;
+  uint32 uid = 3;
+  uint32 gid = 4;
+  string username = 5;
+}
+
+// ---- batched metadata (additive v1, arbitrator decision 2026-11-11) ----
+// Metadata-only batch.  File DATA never travels here (the raw data plane is
+// unchanged; a "write" is not expressible).  Batches are bounded: <=64 items
+// and <=256 KiB encoded; every item carries its own errno.  Transport
+// failures (gRPC status) apply to the whole batch; business errnos are
+// per-item so one failure does not poison the rest.
+message MetadataOp {
+  oneof op {
+    CreateOpenRequest create_open = 1;
+    MkdirRequest mkdir = 2;
+    MknodRequest mknod = 3;
+    SymlinkRequest symlink = 4;
+    UnlinkRequest unlink = 5;   // directory=true is rmdir
+    RenameRequest rename = 6;
+    LinkRequest link = 7;
+    SetAttrRequest set_attr = 8;
+    CloseRequest close = 9;
+  }
+}
+message MetadataOpResult {
+  int32 errno = 1;
+  string message = 2;
+  Stat stat = 3;
+  uint64 fh = 4;
+  // Additive v1 (Wave 3): true when CreateOpen created a new regular file.
+  bool created = 5;
+}
+message MetadataBatchRequest {
+  repeated MetadataOp ops = 1;
+}
+message MetadataBatchReply {
+  int32 errno = 1;
+  string message = 2;
+  repeated MetadataOpResult results = 3;
+}
+
+// ---- exclusive claims (A8) ----
+
+message ClaimRequest {
+  uint64 ino = 1;
+  bool exclusive = 2;
+  uint64 mount = 3; // client-generated per-mount random id
+}
+message ClaimReply {
+  int32 errno = 1;
+  string message = 2;
+  uint64 epoch = 3;
+  uint32 lease_seconds = 4;
+  uint32 granted_flags = 5;
+}
+message ClaimReleaseRequest {
+  uint64 ino = 1;
+  uint64 mount = 2;
+}
+message ClaimReleaseReply {
+  int32 errno = 1;
+  string message = 2;
+}
+
+// ---- mount-time prefetch (additive v1, 2026-11-16) ----
+//
+// The FUSE daemon asks for a bounded snapshot of the mount namespace plus the
+// contents ("blobs") of recently hot files. Items stream in this order:
+// PrefetchDir items (metadata), then per file one PrefetchBlobMeta followed by
+// its PrefetchBlobData frames (offset 0 upward, `last` marks the end), then one
+// MountPrefetchStats. Budgets are declared by the client and clamped by the
+// server. Prefetch is advisory: dropping the stream cancels it, and any
+// failure degrades to ordinary List/Lookup/data reads — it never fails the
+// mount. See prd/mount-prefetch.md.
+
+message MountPrefetchRequest {
+  uint64 root = 1;             // remote inode of the mount root
+  uint32 max_dirs = 2;         // directory listings (0 = server default)
+  uint32 max_dir_entries = 3;  // total entries across all listings
+  uint64 max_meta_bytes = 4;   // serialized metadata budget
+  uint32 max_files = 5;        // hot blobs to push
+  uint64 max_blob_bytes = 6;   // total blob payload budget; 0 = metadata only
+  uint64 max_file_bytes = 7;   // per-file payload cap
+  uint32 frame_bytes = 8;      // preferred data frame size (server clamps)
+  uint32 min_recent_reads = 9; // per-minute-deduplicated recent-read threshold
+                               // (0 = server default)
+}
+message PrefetchDir {
+  uint64 ino = 1;
+  uint64 generation = 2;
+  repeated DirEntry entries = 3;
+  // The listing hit an entry/byte budget and is incomplete; clients must not
+  // use it to answer readdir.
+  bool truncated = 4;
+}
+message PrefetchBlobMeta {
+  uint64 ino = 1;
+  uint64 generation = 2;
+  uint64 size = 3;     // file size at prefetch time; frames sum to it
+  uint64 mtime_ns = 4; // version token for client-side invalidation
+  uint32 kind = 5;     // 1 regular (only regular files are pushed)
+  uint32 recent_reads = 6;
+}
+message PrefetchBlobData {
+  uint64 ino = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  bool last = 4;
+}
+message MountPrefetchStats {
+  uint64 dirs = 1;
+  uint64 entries = 2;
+  uint64 blob_files = 3;
+  uint64 blob_bytes = 4;
+  uint64 skipped_files = 5; // selected but skipped (ACL/size/read error)
+  bool truncated = 6;
+  uint64 elapsed_us = 7;
+}
+message MountPrefetchItem {
+  oneof item {
+    PrefetchDir dir = 1;
+    PrefetchBlobMeta blob_meta = 2;
+    PrefetchBlobData blob_data = 3;
+    MountPrefetchStats stats = 4;
+  }
+}
+
+// ---- Linux 6.x additive metadata RPCs (v0.3) ----
+
+message TmpfileRequest {
+  uint64 parent = 1;
+  uint32 mode = 2;
+  uint32 umask = 3;
+  uint64 mount = 4;
+}
+
+message CloneFileRequest {
+  uint64 src_ino = 1;
+  uint64 src_fh = 2;
+  uint64 dst_ino = 3;
+  uint64 dst_fh = 4;
+}
+
+message ListCookieRequest {
+  uint64 ino = 1;
+  uint64 cookie = 2;
+  uint32 limit = 3;
+}
+message ListCookieEntry {
+  uint64 cookie = 1;
+  string name = 2;
+  Stat stat = 3;
+}
+message ListCookieReply {
+  int32 errno = 1;
+  string message = 2;
+  repeated ListCookieEntry entries = 3;
+  uint64 next_cookie = 4;
+  bool eof = 5;
+}
+
+service Fuse {
+  rpc Stat(StatRequest) returns (StatReply);
+  rpc Lookup(LookupRequest) returns (LookupReply);
+  rpc List(ListRequest) returns (ListReply);
+  rpc CreateOpen(CreateOpenRequest) returns (CreateOpenReply);
+  rpc Mkdir(MkdirRequest) returns (MkdirReply);
+  rpc Mknod(MknodRequest) returns (MknodReply);
+  rpc Symlink(SymlinkRequest) returns (SymlinkReply);
+  rpc Readlink(ReadlinkRequest) returns (ReadlinkReply);
+  rpc Open(OpenRequest) returns (OpenReply);
+  rpc Close(CloseRequest) returns (CloseReply);
+  rpc Truncate(TruncateRequest) returns (TruncateReply);
+  rpc SetAttr(SetAttrRequest) returns (SetAttrReply);
+  rpc Unlink(UnlinkRequest) returns (UnlinkReply);
+  rpc Rename(RenameRequest) returns (RenameReply);
+  rpc Link(LinkRequest) returns (LinkReply);
+  rpc Flush(FlushRequest) returns (FlushReply);
+  rpc Fsync(FsyncRequest) returns (FsyncReply);
+  rpc Fallocate(FallocateRequest) returns (FallocateReply);
+  rpc Lseek(LseekRequest) returns (LseekReply);
+  rpc Access(AccessRequest) returns (AccessReply);
+  rpc StatFs(StatFsRequest) returns (StatFsReply);
+  rpc GetXattr(XattrRequest) returns (XattrReply);
+  rpc SetXattr(XattrSetRequest) returns (XattrOpReply);
+  rpc ListXattr(XattrRequest) returns (XattrListReply);
+  rpc RemoveXattr(XattrRequest) returns (XattrOpReply);
+  rpc GetAcl(AclRequest) returns (AclReply);
+  rpc SetAcl(AclSetRequest) returns (AclReply);
+  rpc SnapshotCreate(SnapshotCreateRequest) returns (SnapshotOpReply);
+  rpc SnapshotList(SnapshotListRequest) returns (SnapshotListReply);
+  rpc SnapshotDelete(SnapshotDeleteRequest) returns (SnapshotOpReply);
+  rpc Clone(CloneRequest) returns (CloneReply);
+  rpc Status(StatusRequest) returns (StatusReply);
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIReply);
+  rpc MetadataBatch(MetadataBatchRequest) returns (MetadataBatchReply);
+  rpc AdminRpc(AdminRpcRequest) returns (AdminRpcReply);
+  rpc Claim(ClaimRequest) returns (ClaimReply);
+  rpc ClaimRelease(ClaimReleaseRequest) returns (ClaimReleaseReply);
+  rpc MountPrefetch(MountPrefetchRequest) returns (stream MountPrefetchItem);
+  rpc Tmpfile(TmpfileRequest) returns (CreateOpenReply);
+  rpc CloneFile(CloneFileRequest) returns (StatReply);
+  rpc ListCookie(ListCookieRequest) returns (ListCookieReply);
+}

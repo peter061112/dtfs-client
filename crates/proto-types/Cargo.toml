@@ -1,0 +1,12 @@
+[package]
+name = "dtfs-proto-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lightweight wire protocol types, routing helpers, and host bandwidth limiter shared between DTFS clients and servers"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"

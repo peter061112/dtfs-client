@@ -1,0 +1,25 @@
+[package]
+name = "dtfs-client"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+dtfs-proto-types = { path = "../proto-types" }
+tonic = { version = "=0.11.0", features = ["transport"] }
+prost = "=0.12.6"
+tokio = { version = "=1.44.2", features = ["rt-multi-thread", "sync", "time"] }
+reqwest = { version = "=0.11.27", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "=1.0.219", features = ["derive"] }
+serde_json = "=1.0.140"
+base64 = "=0.22.1"
+bytes = "=1.12.1"
+libc = "=0.2.172"
+sha2 = "=0.10.8"
+
+[build-dependencies]
+tonic-build = "=0.11.0"
+protoc-bin-vendored = "=3.1.0"
+
+[dev-dependencies]
+tokio = { version = "=1.44.2", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+tokio-stream = { version = "=0.1.17", features = ["net"] }

@@ -1,0 +1,144 @@
+# DTFS v0.2.1 CSI Driver Helm Chart values.
+# Supports selective installation (`driver.mode`: kernel | fuse | both) where
+# each mode pulls ONLY its own driver image and never downloads unused drivers.
+
+fullnameOverride: ""
+
+driver:
+  # Supported modes:
+  #   kernel - installs ONLY dtfs-csi-kernel (no fuse3/libfuse3, no /dev/fuse)
+  #   fuse   - installs ONLY dtfs-csi-fuse (no kernel guard, no dtfs-clientd)
+  #   both   - installs separate csi-kernel and csi-fuse containers sharing one CSIDriver
+  mode: both
+  name: csi.dtfs.io
+
+images:
+  pullPolicy: IfNotPresent
+  kernel:
+    repository: registry.example.com/dtfs/dtfs-csi-kernel
+    digest: sha256:61e12f3697a7f190617a30d7d7f4992629a71b871d4a76368ac34784002704d3
+    tag: "0.3.0-dev"
+  fuse:
+    repository: registry.example.com/dtfs/dtfs-csi-fuse
+    digest: sha256:ac9b0dc4e6e94f370ecad057e5c71fe396f39a5ce3f58be1fa551d64e1b4a0d6
+    tag: "0.3.0-dev"
+  provisioner: registry.example.com/dtfs/csi-provisioner@sha256:608640c92ee853e657ce663bc955f866910858d0f5c746da088ffb497d44a453
+  resizer: registry.example.com/dtfs/csi-resizer@sha256:fc764369dcb1dd3a031b6a842e265b7a19766e6817acd1b7bcdd5c413275638b
+  snapshotter: registry.example.com/dtfs/csi-snapshotter@sha256:5f4bb469fec51147ce157329dab598c758da1b018bad6dad26f0ff469326d769
+
+server:
+  endpoint: http://192.0.2.23:7940
+  fuseRpcEndpoint: 192.0.2.23:7941
+  kernelServer: 192.0.2.23:7942
+  kernelDataServer: ""
+  kernelGuardBinary: /opt/dtfs/kernel/guard.sh
+  kernelNodePolicy: dedicated-or-spot
+  kernelAllowedPrefixes: "5.15.,6.8."
+  tokenSecret:
+    name: dtfs-bos-csi-token
+    key: token
+  tokenFile: /var/run/dtfs/token
+  bosSecret:
+    name: ""
+    accessKeyKey: DTFS_BOS_ACCESS_KEY
+    secretKeyKey: DTFS_BOS_SECRET_KEY
+
+serviceAccount:
+  create: true
+  name: ""
+
+rbac:
+  create: true
+  name: ""
+
+csiDriver:
+  create: true
+
+controller:
+  enabled: true
+  replicas: 1
+  stateDir: /var/lib/dtfs/csi-controller
+  useHostPathState: false
+  priorityClassName: ""
+  nodeSelector: {}
+  tolerations: []
+  provisionerEnabled: true
+  resizerEnabled: true
+  snapshotterEnabled: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+
+node:
+  enabled: true
+  kubeletRoot: /var/lib/kubelet
+  stateDir: /var/lib/dtfs/csi-node
+  sharedMountRoot: /var/lib/dtfs/csi-mounts
+  defaultCacheRoot: /data/dtfs-csi-cache
+  hostCacheMountPath: /data
+  cgroupRoot: /host/sys/fs/cgroup
+  priorityClassName: ""
+  # Leave empty to apply the inert sentinel {dtfs.io/node: ""} by default.
+  nodeSelector: {}
+  tolerations: []
+  resources:
+    kernel:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: "4"
+        memory: 4Gi
+    fuse:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: "4"
+        memory: 4Gi
+
+# Example StorageClasses: rendered ONLY for drivers enabled by `driver.mode`.
+# Every StorageClass shares ONE host mountpoint per node across all its PVCs,
+# and independently configures cache_path, cache_disk_bytes, cache_memory_bytes
+# (lazy, zero upfront pre-allocation), read_bps/write_bps, cpu_limit, max_conn_pool.
+storageClasses:
+  - name: dtfs-kernel
+    driver: kernel
+    reclaimPolicy: Delete
+    volumeBindingMode: Immediate
+    allowVolumeExpansion: true
+    parameters:
+      cache_path: /data/dtfs-csi-cache/kernel-default
+      cache_disk_bytes: 16Gi
+      cache_memory_bytes: 2Gi
+      cpu_limit: "2"
+      max_conn_pool: "32"
+      fsync: memory
+      # Single-node exclusive kernel claim on SC-scoped /volumes/sc-<mount_key>:
+      # unlocks kernel dcache, getattr_local, nocaps, ovl_absent (zero DinD overlay2 regression),
+      # and local_meta=on journal. Set exclusive: "false" for multi-node shared RWX access.
+      exclusive: "true"
+      local_meta: "true"
+  - name: dtfs-fuse
+    driver: fuse
+    reclaimPolicy: Delete
+    volumeBindingMode: Immediate
+    allowVolumeExpansion: true
+    parameters:
+      cache_path: /data/dtfs-csi-cache/fuse-default
+      cache_disk_bytes: 16Gi
+      cache_memory_bytes: 2Gi
+      cpu_limit: "2"
+      max_conn_pool: "32"
+      allow_other: "true"
+      allow_weakened_fsync: "true"
+
+volumeSnapshotClass:
+  create: true
+  name: ""
+  deletionPolicy: Delete
+  parameters: {}

@@ -1,0 +1,34 @@
+# Bazel outputs and local developer overrides
+/bazel-*
+/.bazelrc.local
+/bazel/downloader.local.cfg
+/MODULE.bazel.lock
+
+# Rust / Cargo build outputs
+/target/
+/vendor/
+/.cache/
+/.tools/
+
+# Web UI dependencies and build artifacts
+/web/node_modules/
+/web/dist/
+/web/playwright-report/
+/web/test-results/
+
+# Kernel build outputs
+*.ko
+*.o
+*.mod
+*.mod.c
+*.order
+*.symvers
+.cache.mk
+*.cmd
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*~
+__pycache__/
+*.pyc

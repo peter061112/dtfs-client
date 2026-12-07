@@ -1,0 +1,2 @@
+obj-m += dtfs.o
+ccflags-y += -Werror

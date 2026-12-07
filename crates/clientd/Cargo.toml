@@ -1,0 +1,26 @@
+[package]
+name = "dtfs-clientd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dtfs_clientd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dtfs-clientd"
+path = "src/main.rs"
+
+[dependencies]
+dtfs-proto-types = { path = "../proto-types" }
+tokio = { version = "=1.44.2", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal", "fs"] }
+reqwest = { version = "=0.11.27", default-features = false, features = ["rustls-tls", "json"] }
+bytes = "=1.12.1"
+serde = { version = "=1.0.219", features = ["derive"] }
+serde_json = "=1.0.140"
+sha2 = "=0.10.8"
+hmac = "=0.12.1"
+hex = "=0.4.3"
+libc = "=0.2.172"
+time = { version = "=0.3.36", features = ["formatting", "macros"] }
