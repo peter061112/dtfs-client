@@ -17,11 +17,17 @@
 #define DTF1_PROTO_H
 
 #include <linux/types.h>
+#include <linux/ioctl.h>
 #ifdef __KERNEL__
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
+#include <linux/string.h>
+#include <linux/math64.h>
 #else
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 #define BUILD_BUG_ON(condition) _Static_assert(!(condition), #condition)
 #endif
 
@@ -318,8 +324,14 @@ struct dtfs_snap_clone_request {
  * Old servers ignore unknown request bits and would store without the
  * check, so the client only sends the flag when this bit is granted. */
 #define DTFS_CAP_DIGEST_VER (1U << 15)
-/* GETATTR(2) request flags value: stat + be64 content generation. */
-#define DTFS_GETATTR_FLAG_GEN 2U
+/* GETATTR(2) request flags:
+ *   0 = stat (64B)
+ *   1 = stat + be64 allocated blocks (72B)
+ *   2 = stat + be64 content generation (72B)
+ *   3 = stat + be64 allocated blocks + be64 content generation (80B) */
+#define DTFS_GETATTR_FLAG_BLOCKS 1U
+#define DTFS_GETATTR_FLAG_GEN    2U
+#define DTFS_GETATTR_FLAG_BOTH   (DTFS_GETATTR_FLAG_BLOCKS | DTFS_GETATTR_FLAG_GEN)
 /* SETXATTR(21) request header flags bit: expected generation in `offset`. */
 #define DTFS_XATTR_SET_FLAG_EXPECT_GEN (1U << 31)
 
@@ -494,6 +506,323 @@ struct dtfs_caps_reply {
  __be32 token_ttl_secs;
 } __packed;
 
+/* ---- v0.3 governance, lock, fallocate & prefix ACL wire contracts ---- */
+
+/* DTFS_QOS_POLICY(47): flags=0 get policy, flags=1 set policy.
+ * All bandwidth fields are strictly in BYTES/sec (never bits/sec). */
+#define DTFS_QOS_FLAG_GET 0U
+#define DTFS_QOS_FLAG_SET 1U
+struct dtfs_qos_policy_wire {
+ __be64 read_iops;
+ __be64 write_iops;
+ __be64 meta_iops;
+ __be64 read_bytes_per_sec;
+ __be64 write_bytes_per_sec;
+ __be64 quota_bytes;
+ __be64 quota_used_bytes;
+ __be64 quota_inodes;
+ __be64 quota_used_inodes;
+ __be32 max_handles;
+ __be32 reserved;
+} __packed;
+
+/* DTFS_LOCK(48): distributed flock(2) and POSIX fcntl(F_GETLK/F_SETLK/F_SETLKW). */
+#define DTFS_LOCK_OP_SETLK   1U
+#define DTFS_LOCK_OP_SETLKW  2U
+#define DTFS_LOCK_OP_GETLK   3U
+#define DTFS_LOCK_OP_FLOCK   4U
+#define DTFS_LOCK_TYPE_RD    1U
+#define DTFS_LOCK_TYPE_WR    2U
+#define DTFS_LOCK_TYPE_UN    3U
+#define DTFS_LOCK_F_NONBLOCK (1U << 0)
+struct dtfs_lock_request {
+ __be64 owner;
+ __be64 start;
+ __be64 len;              /* 0 = to EOF */
+ __be32 op;
+ __be32 type;
+ __be32 pid;
+ __be32 flags;
+} __packed;
+struct dtfs_lock_reply {
+ __be64 start;
+ __be64 len;
+ __be32 type;             /* DTFS_LOCK_TYPE_UN = no conflict */
+ __be32 pid;
+} __packed;
+
+/* DTFS_ACL_POLICY(50): longest-prefix ACL rule table (max 1024 rules). */
+#define DTFS_ACL_FLAG_GET      0U
+#define DTFS_ACL_FLAG_SET      1U
+#define DTFS_ACL_MODE_OFF      0U
+#define DTFS_ACL_MODE_ENFORCE  1U
+#define DTFS_ACL_MODE_AUDIT    2U
+#define DTFS_ACL_EFFECT_DENY   0U
+#define DTFS_ACL_EFFECT_ALLOW  1U
+#define DTFS_ACL_PERM_READ     (1U << 0)
+#define DTFS_ACL_PERM_WRITE    (1U << 1)
+#define DTFS_ACL_PERM_CREATE   (1U << 2)
+#define DTFS_ACL_PERM_DELETE   (1U << 3)
+#define DTFS_ACL_PERM_LIST     (1U << 4)
+#define DTFS_ACL_PERM_TRAVERSE (1U << 5)
+#define DTFS_ACL_PERM_ADMIN    (1U << 6)
+#define DTFS_ACL_PERM_ALL      0x7FU
+#define DTFS_ACL_ANY_ID        0xFFFFFFFFU
+#define DTFS_ACL_MAX_RULES     1024U
+#define DTFS_ACL_PREFIX_MAX    256U
+struct dtfs_acl_policy_hdr {
+ __be32 mode;
+ __be32 default_effect;
+ __be32 rule_count;
+ __be32 reserved;
+} __packed;
+struct dtfs_acl_rule_wire {
+ __be32 uid;
+ __be32 gid;
+ __be32 perm_mask;
+ __be32 effect;
+ __be32 priority;
+ __be32 prefix_len;
+ /* followed by prefix[prefix_len] */
+} __packed;
+
+/* Per-inode write generation stride: 2^24 yields 2^40 (1.09T) incarnations
+ * before 64-bit wraparound (vs 16.77M with the old 2^40 stride). */
+#define DTFS_WRITE_GEN_STRIDE_BITS 24U
+#define DTFS_WRITE_GEN_STRIDE      (1ULL << DTFS_WRITE_GEN_STRIDE_BITS)
+
+/* Standard user.sha256 xattr format: 64-byte lowercase ASCII hex (FUSE v2 parity). */
+#define DTFS_SHA256_RAW_BYTES 32U
+#define DTFS_SHA256_HEX_BYTES 64U
+
+static inline void dtfs_sha256_to_hex(const __u8 raw[DTFS_SHA256_RAW_BYTES],
+				      char hex[DTFS_SHA256_HEX_BYTES])
+{
+ static const char digits[16] = "0123456789abcdef";
+ unsigned int i;
+
+ for (i = 0; i < DTFS_SHA256_RAW_BYTES; i++) {
+  hex[i * 2] = digits[(raw[i] >> 4) & 0xf];
+  hex[i * 2 + 1] = digits[raw[i] & 0xf];
+ }
+}
+
+static inline int dtfs_hex_nibble(char c)
+{
+ if (c >= '0' && c <= '9')
+  return c - '0';
+ if (c >= 'a' && c <= 'f')
+  return c - 'a' + 10;
+ if (c >= 'A' && c <= 'F')
+  return c - 'A' + 10;
+ return -1;
+}
+
+static inline int dtfs_sha256_from_hex(const char hex[DTFS_SHA256_HEX_BYTES],
+				       __u8 raw[DTFS_SHA256_RAW_BYTES])
+{
+ unsigned int i;
+
+ for (i = 0; i < DTFS_SHA256_RAW_BYTES; i++) {
+  int hi = dtfs_hex_nibble(hex[i * 2]);
+  int lo = dtfs_hex_nibble(hex[i * 2 + 1]);
+
+  if (hi < 0 || lo < 0)
+   return -1;
+  raw[i] = (__u8)((hi << 4) | lo);
+ }
+ return 0;
+}
+
+/* Pure integer GCRA (Generic Cell Rate Algorithm) limiter.
+ * Units are caller-chosen (1 for IOPS, bytes for bytes/sec — never * 8). */
+struct dtfs_gcra {
+ __u64 tat_ns;
+ __u64 rate_per_sec;
+ __u64 burst_units;
+};
+
+static inline __u64 dtfs_u64_div(__u64 num, __u64 den)
+{
+#ifdef __KERNEL__
+ return div64_u64(num, den);
+#else
+ return num / den;
+#endif
+}
+
+static inline void dtfs_gcra_init(struct dtfs_gcra *g, __u64 rate_per_sec,
+				  __u64 burst_units)
+{
+ g->tat_ns = 0;
+ g->rate_per_sec = rate_per_sec;
+ g->burst_units = burst_units;
+}
+
+/* Returns true if admitted (updating g->tat_ns); false with *wait_ns_out > 0
+ * when the caller must sleep before retrying. */
+static inline bool dtfs_gcra_check_ns(struct dtfs_gcra *g, __u64 now_ns,
+				      __u64 units, __u64 *wait_ns_out)
+{
+ __u64 rate = g->rate_per_sec;
+ __u64 burst = g->burst_units;
+ __u64 cost_ns, burst_ns, tat, allow_at;
+
+ if (wait_ns_out)
+  *wait_ns_out = 0;
+ if (!rate || !units)
+  return true;
+ if (burst < units)
+  burst = units;
+ /* Compute (units * 1e9) / rate without 64-bit overflow. */
+ if (units > (~0ULL) / 1000000000ULL)
+  cost_ns = dtfs_u64_div(units, rate) * 1000000000ULL;
+ else
+  cost_ns = dtfs_u64_div(units * 1000000000ULL, rate);
+ if (!cost_ns)
+  cost_ns = 1;
+ if (burst > (~0ULL) / 1000000000ULL)
+  burst_ns = dtfs_u64_div(burst, rate) * 1000000000ULL;
+ else
+  burst_ns = dtfs_u64_div(burst * 1000000000ULL, rate);
+ if (burst_ns < cost_ns)
+  burst_ns = cost_ns;
+ tat = g->tat_ns < now_ns ? now_ns : g->tat_ns;
+ allow_at = (tat + cost_ns > burst_ns) ? (tat + cost_ns - burst_ns) : 0;
+ if (now_ns < allow_at) {
+  if (wait_ns_out)
+   *wait_ns_out = allow_at - now_ns;
+  return false;
+ }
+ g->tat_ns = tat + cost_ns;
+ return true;
+}
+
+/* Shared longest-prefix + priority + Deny-Wins ACL matcher. */
+struct dtfs_acl_rule_pod {
+ __u32 uid;        /* DTFS_ACL_ANY_ID = wildcard */
+ __u32 gid;        /* DTFS_ACL_ANY_ID = wildcard */
+ __u32 perm_mask;  /* DTFS_ACL_PERM_* */
+ __u32 effect;     /* DTFS_ACL_EFFECT_{DENY,ALLOW} */
+ __u32 priority;
+ __u16 prefix_len;
+ __u16 reserved;
+ char prefix[DTFS_ACL_PREFIX_MAX];
+};
+
+static inline bool dtfs_acl_prefix_matches(const char *prefix, __u16 plen,
+					   const char *path, size_t path_len)
+{
+ if (!plen)
+  return true;
+ if (plen == 1 && prefix[0] == '/')
+  return path_len >= 1 && path[0] == '/';
+ if (path_len < plen)
+  return false;
+ if (memcmp(path, prefix, plen) != 0)
+  return false;
+ if (path_len == plen)
+  return true;
+ return path[plen] == '/' || prefix[plen - 1] == '/';
+}
+
+/* Evaluate longest-prefix ACL rules.  Returns true if allowed, false if denied. */
+static inline bool dtfs_acl_eval_rules(const struct dtfs_acl_rule_pod *rules,
+				       __u32 count, __u32 default_effect,
+				       const char *path, size_t path_len,
+				       __u32 uid, __u32 gid, __u32 need_perm)
+{
+ bool matched = false;
+ __u16 best_len = 0;
+ __u32 best_prio = 0;
+ __u32 best_effect = default_effect;
+ __u32 i;
+
+ if (!path || !path_len)
+  return default_effect == DTFS_ACL_EFFECT_ALLOW;
+ for (i = 0; i < count; i++) {
+  const struct dtfs_acl_rule_pod *r = &rules[i];
+
+  if (r->uid != DTFS_ACL_ANY_ID && r->uid != uid)
+   continue;
+  if (r->gid != DTFS_ACL_ANY_ID && r->gid != gid)
+   continue;
+  if ((r->perm_mask & need_perm) != need_perm)
+   continue;
+  if (!dtfs_acl_prefix_matches(r->prefix, r->prefix_len, path, path_len))
+   continue;
+  if (!matched || r->prefix_len > best_len ||
+      (r->prefix_len == best_len && r->priority > best_prio) ||
+      (r->prefix_len == best_len && r->priority == best_prio &&
+       r->effect == DTFS_ACL_EFFECT_DENY)) {
+   matched = true;
+   best_len = r->prefix_len;
+   best_prio = r->priority;
+   best_effect = r->effect;
+  }
+ }
+ return best_effect == DTFS_ACL_EFFECT_ALLOW;
+}
+
+static inline bool dtfs_path_is_csidata_reserved(const char *path, size_t len)
+{
+ if (!path || !len)
+  return false;
+ if (len == 9 && memcmp(path, "/.csidata", 9) == 0)
+  return true;
+ if (len > 9 && memcmp(path, "/.csidata/", 10) == 0)
+  return true;
+ return false;
+}
+
+/* ---- Userspace IOCTL ABI for dtfs.ko hard limits, quota & prefix ACLs ---- */
+#define DTFS_IOCTL_MAGIC 'D'
+
+struct dtfs_ioctl_limits {
+ __u64 max_dirty_bytes;
+ __u64 max_inflight_bytes;
+ __u64 max_cached_inodes;
+ __u64 max_cached_dentries;
+ __u64 cache_disk_bytes;
+ __u64 read_iops;
+ __u64 write_iops;
+ __u64 meta_iops;
+ __u64 read_bytes_per_sec;
+ __u64 write_bytes_per_sec;
+ __u64 quota_bytes;
+ __u64 quota_inodes;
+ __u32 max_inflight_rpcs;
+ __u32 max_open_files;
+ __u32 dirty_admit_ms;
+ __u32 acl_mode;
+ __u32 acl_default;
+ __u32 reserved;
+};
+
+struct dtfs_ioctl_quota {
+ __u64 quota_bytes;
+ __u64 used_bytes;
+ __u64 quota_inodes;
+ __u64 used_inodes;
+ __u64 dirty_bytes;
+ __u64 wb_terminal_errors;
+ __u32 open_files;
+ __u32 inflight_rpcs;
+};
+
+struct dtfs_ioctl_acl_table {
+ __u32 mode;
+ __u32 default_effect;
+ __u32 rule_count;
+ __u32 reserved;
+ struct dtfs_acl_rule_pod rules[];
+};
+
+#define DTFS_IOCTL_GET_LIMITS    _IOR(DTFS_IOCTL_MAGIC, 1, struct dtfs_ioctl_limits)
+#define DTFS_IOCTL_SET_LIMITS    _IOW(DTFS_IOCTL_MAGIC, 2, struct dtfs_ioctl_limits)
+#define DTFS_IOCTL_GET_QUOTA     _IOR(DTFS_IOCTL_MAGIC, 3, struct dtfs_ioctl_quota)
+#define DTFS_IOCTL_SET_ACL_RULES _IOW(DTFS_IOCTL_MAGIC, 4, struct dtfs_ioctl_acl_table)
+
 static inline void dtf1_proto_build_asserts(void)
 {
  BUILD_BUG_ON(DTFS_MAGIC != 0x44544631U);
@@ -504,8 +833,12 @@ static inline void dtf1_proto_build_asserts(void)
  BUILD_BUG_ON(DTFS_LOCK != 48U);
  BUILD_BUG_ON(DTFS_FALLOCATE != 49U);
  BUILD_BUG_ON(DTFS_ACL_POLICY != 50U);
+ BUILD_BUG_ON(DTFS_WRITE_GEN_STRIDE != (1ULL << 24));
+ BUILD_BUG_ON(DTFS_SHA256_HEX_BYTES != 64U);
  BUILD_BUG_ON(DTFS_CAP_DIGEST_VER != (1U << 15));
+ BUILD_BUG_ON(DTFS_GETATTR_FLAG_BLOCKS != 1U);
  BUILD_BUG_ON(DTFS_GETATTR_FLAG_GEN != 2U);
+ BUILD_BUG_ON(DTFS_GETATTR_FLAG_BOTH != 3U);
  BUILD_BUG_ON(DTFS_CAP_STATELESS_DATA != (1U << 18));
  BUILD_BUG_ON(DTFS_CAP_DATA_BARRIER != (1U << 19));
  BUILD_BUG_ON(DTFS_CAP_DATA_BARRIER_SIZE != (1U << 20));
@@ -538,6 +871,11 @@ static inline void dtf1_proto_build_asserts(void)
  BUILD_BUG_ON(sizeof(struct dtfs_snap_entry) != 32);
  BUILD_BUG_ON(sizeof(struct dtfs_snap_delete_reply) != 8);
  BUILD_BUG_ON(sizeof(struct dtfs_snap_clone_request) != 16);
+ BUILD_BUG_ON(sizeof(struct dtfs_qos_policy_wire) != 80);
+ BUILD_BUG_ON(sizeof(struct dtfs_lock_request) != 40);
+ BUILD_BUG_ON(sizeof(struct dtfs_lock_reply) != 24);
+ BUILD_BUG_ON(sizeof(struct dtfs_acl_policy_hdr) != 16);
+ BUILD_BUG_ON(sizeof(struct dtfs_acl_rule_wire) != 24);
 
  BUILD_BUG_ON(offsetof(struct dtfs_request, payload_len) != 52);
  BUILD_BUG_ON(offsetof(struct dtfs_response, error) != 16);

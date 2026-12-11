@@ -14,11 +14,21 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 const USAGE: &str = "DTFS\n\
-  dtfs mount MOUNTPOINT [--root /] [--driver fuse|kernel] [--max-entries N] [--allow-other true|false]\n\
+  dtfs login [--endpoint URL] [--prefix /p] [--readonly] [--ttl 30d] [--token-out FILE] [--oidc-issuer URL]\n\
+  dtfs logout [--endpoint URL]\n\
+  dtfs whoami [--endpoint URL] [--token-file FILE]\n\
+  dtfs token create [--prefix /p] [--readonly] [--ttl 30d] [--name NAME] [--token-out FILE]\n\
+  dtfs token list | token revoke TOKEN_ID\n\
+  dtfs local-mount MOUNTPOINT [--driver fuse|kernel] [--local-server-lib PATH] [--local-server-sha256 HEX] [--allow-unverified-local-lib]\n\
+      [--cache-dir PATH] [--bos-config PATH] [--local-backend PATH] [--local-admin-socket PATH]\n\
+      [--max-rss-bytes N] [--max-read-iops N] [--max-write-iops N] [--max-meta-iops N] [--max-read-bps N] [--max-write-bps N] [--quota-bytes N] [--quota-files N]\n\
+  dtfs mount MOUNTPOINT [--root /] [--driver fuse|kernel] [--auth token|device|anonymous] [--local-server] [--max-entries N] [--allow-other true|false]\n\
       [--fuse-engine auto|v2|legacy] [--direct-bos true|false] [--data-plane auto|embedded|clientd|legacy] [--clientd-addr IP:PORT]\n\
       [--cache-dir PATH] [--ram-write-bytes N] [--ram-read-bytes N] [--disk-cache-bytes N] [--pack-target-bytes N] [--flush-interval-ms N] [--flush-dirty-bytes N]\n\
       [--bos-max-concurrency N] [--bos-access-key-env VAR] [--bos-secret-key-env VAR] [--fuse-workers N] [--fuse-max-background N] [--fuse-writeback true|false]\n\
       [--fuse-splice auto|on|off|true|false] [--fuse-passthrough auto|on|off|true|false] [--fuse-io-uring auto|on|off|true|false] [--fuse-request-timeout N] [--metrics-listen IP:PORT] [--coherence-endpoint URL|off] [--coherence-lease-ttl-secs N] [--read-only true|false]\n\
+      [--statfs-usage global|mount_root|path] [--max-rss-bytes N] [--max-dirty-bytes N] [--max-spill-bytes N] [--max-cached-inodes N] [--max-open-files N]\n\
+      [--max-read-iops N] [--max-write-iops N] [--max-meta-iops N] [--max-read-bps N] [--max-write-bps N] [--quota-bytes N] [--quota-files N]\n\
       [--cache-profile compat|isolated-cache|isolated-writeback] [--metadata-ttl-ms N] [--rpc-endpoint HOST:PORT] [--rpc-concurrency N] [--data-transport raw-http|raw-batch-http|raw-rw-batch-http|peer-http|peer-write-http|peer-batch-http|peer-write-batch-http|peer-write-rw-batch-http|peer-page-write-rw-batch-http]\n\
       [--peer-page-reads true|false] [--peer-page-pack-coalescing true|false] [--writeback-max-background N] [--writeback-queue-bytes N]\n\
   dtfs unmount MOUNTPOINT [--lazy [true|false]]\n\
@@ -169,6 +179,35 @@ impl Args {
                     "coherence-endpoint",
                     "coherence-lease-ttl-secs",
                     "lazy",
+                    // v0.3.0 auth / device-flow / PAT flags
+                    "prefix",
+                    "readonly",
+                    "ttl",
+                    "token-out",
+                    "oidc-issuer",
+                    "auth",
+                    "token-id",
+                    "name",
+                    // v0.3.0 standalone local-server & hard-limits / QoS / quota flags
+                    "local-server",
+                    "local-server-lib",
+                    "local-server-sha256",
+                    "allow-unverified-local-lib",
+                    "bos-config",
+                    "local-backend",
+                    "local-admin-socket",
+                    "max-rss-bytes",
+                    "max-dirty-bytes",
+                    "max-spill-bytes",
+                    "max-cached-inodes",
+                    "max-open-files",
+                    "max-read-iops",
+                    "max-write-iops",
+                    "max-meta-iops",
+                    "max-read-bps",
+                    "max-write-bps",
+                    "quota-bytes",
+                    "quota-files",
                 ]
                 .contains(&key)
                 {
@@ -186,10 +225,13 @@ impl Args {
                         Some(next) if next.starts_with("--") => "true".to_owned(),
                         Some(_) => args.next().unwrap_or_else(|| "true".to_owned()),
                     }
-                } else if key == "lazy" {
-                    // `dtfs unmount --lazy /mnt` must not consume the positional
-                    // mountpoint as the value of `--lazy`; accept explicit
-                    // `true`/`false` or bare `--lazy` (= true).
+                } else if matches!(
+                    key,
+                    "lazy" | "readonly" | "local-server" | "allow-unverified-local-lib"
+                ) {
+                    // Switch flags must not consume a following positional mountpoint
+                    // or subcommand argument; accept explicit `true`/`false` or bare
+                    // flag (= true).
                     match args.peek().map(String::as_str) {
                         Some("true" | "false") => args.next().unwrap_or_else(|| "true".to_owned()),
                         _ => "true".to_owned(),
@@ -586,7 +628,26 @@ fn parse_fuse_engine_hint(args: &Args) -> Result<FuseEngineHint> {
             Error::new(libc::EINVAL, "--clientd-addr must be a valid IP:port")
         })?),
     };
-    let has_v2_flag = FUSE_V2_TRIGGER_OPTIONS
+    let local_server_requested = bool_option(args, "local-server")?
+        || args.options.contains_key("local-server-lib");
+    let has_v2_flag = local_server_requested
+        || FUSE_V2_TRIGGER_OPTIONS
+            .iter()
+            .any(|opt| args.options.contains_key(*opt))
+        || [
+            "max-rss-bytes",
+            "max-spill-bytes",
+            "max-dirty-bytes",
+            "max-cached-inodes",
+            "max-open-files",
+            "max-read-iops",
+            "max-write-iops",
+            "max-meta-iops",
+            "max-read-bps",
+            "max-write-bps",
+            "quota-bytes",
+            "quota-files",
+        ]
         .iter()
         .any(|opt| args.options.contains_key(*opt));
 
@@ -1458,6 +1519,145 @@ fn build_fuse_v2_config(
         cfg.coherence_lease_ttl_secs = ttl;
     }
 
+    // v0.3.0 statfs usage scope (`global` | `mount_root` | `path`).
+    if let Some(raw_usage) = args.options.get("statfs-usage") {
+        cfg.statfs_usage = match raw_usage.as_str() {
+            "global" => dtfs_fuse::v2::fs::StatfsUsageMode::Global,
+            "mount_root" | "path" => dtfs_fuse::v2::fs::StatfsUsageMode::MountRoot,
+            other => {
+                return Err(Error::new(
+                    libc::EINVAL,
+                    format!("--statfs-usage must be global or mount_root, not {other}"),
+                ));
+            }
+        };
+    }
+
+    // v0.3.0 hard limits, QoS & quota parity options.
+    if args.options.contains_key("max-rss-bytes") {
+        let v = args.number("max-rss-bytes", 0)?;
+        cfg.max_rss_bytes = v;
+        cfg.clientd_config.max_rss_bytes = v;
+    }
+    if args.options.contains_key("max-dirty-bytes") {
+        let v = args.number("max-dirty-bytes", 0)?;
+        if v == 0 {
+            return Err(Error::new(libc::EINVAL, "--max-dirty-bytes must be >= 1"));
+        }
+        cfg.clientd_config.max_dirty_bytes_total = v;
+    }
+    if args.options.contains_key("max-spill-bytes") {
+        let v = args.number("max-spill-bytes", 0)?;
+        if v == 0 {
+            return Err(Error::new(libc::EINVAL, "--max-spill-bytes must be >= 1"));
+        }
+        cfg.clientd_config.max_spill_bytes = v;
+    }
+    if args.options.contains_key("max-cached-inodes") {
+        let v = checked_usize(args.number("max-cached-inodes", 0)?)?;
+        if v == 0 {
+            return Err(Error::new(libc::EINVAL, "--max-cached-inodes must be >= 1"));
+        }
+        cfg.max_inodes = v;
+        cfg.max_dir_entries = v.saturating_mul(2).max(v);
+        cfg.max_pinned_inodes = v;
+        cfg.hard_max_pinned_inodes = v.saturating_mul(2).max(v);
+    }
+    if args.options.contains_key("max-open-files") {
+        let v = checked_usize(args.number("max-open-files", 0)?)?;
+        if v == 0 {
+            return Err(Error::new(libc::EINVAL, "--max-open-files must be >= 1"));
+        }
+        cfg.max_open_handles = v;
+    }
+    if args.options.contains_key("max-read-iops") {
+        let v = args.number("max-read-iops", 0)?;
+        cfg.max_read_iops = v;
+        cfg.clientd_config.max_read_iops = v;
+    }
+    if args.options.contains_key("max-write-iops") {
+        let v = args.number("max-write-iops", 0)?;
+        cfg.max_write_iops = v;
+        cfg.clientd_config.max_write_iops = v;
+    }
+    if args.options.contains_key("max-meta-iops") {
+        let v = args.number("max-meta-iops", 0)?;
+        cfg.max_meta_iops = v;
+        cfg.clientd_config.max_meta_iops = v;
+    }
+    if args.options.contains_key("max-read-bps") {
+        let v = args.number("max-read-bps", 0)?;
+        cfg.max_read_bps = v;
+        cfg.clientd_config.max_read_bytes_per_sec = v;
+    }
+    if args.options.contains_key("max-write-bps") {
+        let v = args.number("max-write-bps", 0)?;
+        cfg.max_write_bps = v;
+        cfg.clientd_config.max_write_bytes_per_sec = v;
+    }
+    if args.options.contains_key("quota-bytes") {
+        cfg.quota_bytes = args.number("quota-bytes", 0)?;
+    }
+    if args.options.contains_key("quota-files") {
+        cfg.quota_files = args.number("quota-files", 0)?;
+    }
+
+    // v0.3.0 zero-copy in-process standalone local server (`--local-server` / `dtfs local-mount`).
+    if let Some(local_backend) = args.options.get("local-backend") {
+        cfg.clientd_config.local_backend = Some(local_backend.clone());
+    }
+    let local_server_enabled =
+        bool_option(args, "local-server")? || args.options.contains_key("local-server-lib");
+    if local_server_enabled {
+        let lib_path = args
+            .options
+            .get("local-server-lib")
+            .cloned()
+            .or_else(|| env::var("DTFS_LOCAL_SERVER_LIB").ok())
+            .unwrap_or_else(|| "/usr/lib/dtfs/libdtfs_local_server.so".to_owned());
+        cfg.local_server_lib = Some(std::path::PathBuf::from(lib_path));
+        cfg.local_server_sha256 = args
+            .options
+            .get("local-server-sha256")
+            .cloned()
+            .or_else(|| env::var("DTFS_LOCAL_SERVER_SHA256").ok());
+        cfg.allow_unverified_local_lib = bool_option(args, "allow-unverified-local-lib")?;
+        let mut local_cfg = json!({
+            "cache_dir": cfg.clientd_config.cache_dir,
+        });
+        if let Some(p) = args.options.get("bos-config") {
+            local_cfg["bos_config"] = json!(p);
+        }
+        if let Some(p) = args.options.get("local-backend") {
+            local_cfg["local_backend"] = json!(p);
+        }
+        if let Some(p) = args.options.get("local-admin-socket") {
+            local_cfg["admin_socket"] = json!(p);
+        }
+        if cfg.quota_bytes > 0 {
+            local_cfg["quota_bytes"] = json!(cfg.quota_bytes);
+        }
+        if cfg.quota_files > 0 {
+            local_cfg["quota_files"] = json!(cfg.quota_files);
+        }
+        if cfg.max_read_iops > 0 {
+            local_cfg["max_read_iops"] = json!(cfg.max_read_iops);
+        }
+        if cfg.max_write_iops > 0 {
+            local_cfg["max_write_iops"] = json!(cfg.max_write_iops);
+        }
+        if cfg.max_meta_iops > 0 {
+            local_cfg["max_meta_iops"] = json!(cfg.max_meta_iops);
+        }
+        if cfg.max_read_bps > 0 {
+            local_cfg["max_read_bytes_per_sec"] = json!(cfg.max_read_bps);
+        }
+        if cfg.max_write_bps > 0 {
+            local_cfg["max_write_bytes_per_sec"] = json!(cfg.max_write_bps);
+        }
+        cfg.local_server_config_json = Some(local_cfg.to_string());
+    }
+
     Ok(cfg)
 }
 /// `snapshot upload --action` (A3-9): the daemon implements
@@ -1564,7 +1764,80 @@ fn output(value: Value) -> Result<()> {
         .map_err(|e| Error::new(libc::EIO, e.to_string()))?;
     writeln!(out).map_err(ioerror)
 }
+/// Normalize top-level command aliases (`dtfs local-mount <MOUNTPOINT>` -> `dtfs mount <MOUNTPOINT> --local-server=true`).
+fn normalize_cli_command(mut args: Args) -> Result<Args> {
+    if args.words.first().map(String::as_str) == Some("local-mount") {
+        if args.options.get("local-server").map(String::as_str) == Some("false") {
+            return Err(Error::new(
+                libc::EINVAL,
+                "`dtfs local-mount` conflicts with --local-server=false",
+            ));
+        }
+        args.words[0] = "mount".to_owned();
+        args.options
+            .entry("local-server".to_owned())
+            .or_insert_with(|| "true".to_owned());
+    }
+    Ok(args)
+}
+
+/// RAII temporary `0600` token file for passing a Device-Flow PAT to `dtfs.ko` via `token_fd`.
+struct EphemeralTokenFile {
+    path: std::path::PathBuf,
+    file: File,
+}
+
+impl EphemeralTokenFile {
+    fn create(token: &str) -> Result<Self> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = env::temp_dir().join(format!(
+            ".dtfs-device-token-{}-{}.tok",
+            std::process::id(),
+            nanos
+        ));
+        let mut bytes = token.as_bytes().to_vec();
+        bytes.push(b'\n');
+        dtfs_client::auth::write_secret_file_atomic(&path, &bytes)?;
+        let file = File::open(&path).map_err(ioerror)?;
+        Ok(Self { path, file })
+    }
+}
+
+impl Drop for EphemeralTokenFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn print_device_auth_prompt(start: &dtfs_client::auth::DeviceAuthResponse) {
+    let url = start
+        .verification_uri_complete
+        .as_deref()
+        .unwrap_or(&start.verification_uri);
+    eprintln!("Open this URL in your browser to authenticate DTFS:");
+    eprintln!("  {url}");
+    eprintln!("User code: {}", start.user_code);
+}
+
+fn resolve_bearer_token_with_store(
+    explicit_token: &str,
+    endpoint: &str,
+) -> Result<String> {
+    if !explicit_token.is_empty() {
+        return Ok(explicit_token.to_owned());
+    }
+    let creds_path = dtfs_client::auth::default_credentials_path()?;
+    if let Some(cred) = dtfs_client::auth::load_valid_credential(&creds_path, endpoint)? {
+        return Ok(cred.token);
+    }
+    Ok(String::new())
+}
+
 fn run(args: Args) -> Result<()> {
+    let args = normalize_cli_command(args)?;
     let command = args.words.first().map(String::as_str).unwrap_or("help");
     if command == "help" {
         print!("{USAGE}");
@@ -1573,6 +1846,21 @@ fn run(args: Args) -> Result<()> {
     if command == "version" {
         println!("dtfs {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    let local_server = bool_option(&args, "local-server")?;
+    let auth_mode = match args.options.get("auth").map(String::as_str) {
+        None if local_server => "anonymous",
+        None => "token",
+        Some(m @ ("token" | "device" | "anonymous")) => m,
+        Some(other) => {
+            return Err(Error::new(
+                libc::EINVAL,
+                format!("--auth must be token, device, or anonymous, not {other}"),
+            ));
+        }
+    };
+    if args.options.contains_key("auth") && command != "mount" {
+        return Err(Error::new(libc::EINVAL, "--auth applies only to mount"));
     }
     let driver = args.opt("driver", "fuse");
     if args.options.contains_key("writeback-max-background")
@@ -1592,10 +1880,12 @@ fn run(args: Args) -> Result<()> {
         ));
     }
     if command != "mount" || driver != "fuse" {
-        if let Some(opt) = FUSE_V2_ALL_OPTIONS
-            .iter()
-            .find(|opt| args.options.contains_key(**opt))
-        {
+        if let Some(opt) = FUSE_V2_ALL_OPTIONS.iter().find(|opt| {
+            if local_server && command == "mount" && **opt == "cache-dir" {
+                return false;
+            }
+            args.options.contains_key(**opt)
+        }) {
             return Err(Error::new(
                 libc::EINVAL,
                 format!("--{opt} applies only to FUSE mounts"),
@@ -1686,7 +1976,12 @@ fn run(args: Args) -> Result<()> {
     if command == "mount" && driver != "fuse" && driver != "kernel" {
         return Err(Error::new(libc::EINVAL, "--driver must be fuse or kernel"));
     }
-    if command == "mount" && driver == "kernel" && !args.options.contains_key("token-file") {
+    if command == "mount"
+        && driver == "kernel"
+        && !local_server
+        && auth_mode == "token"
+        && !args.options.contains_key("token-file")
+    {
         return Err(Error::new(
             libc::EINVAL,
             "kernel mount requires --token-file; environment token is not accepted",
@@ -1698,7 +1993,7 @@ fn run(args: Args) -> Result<()> {
         .map(File::open)
         .transpose()
         .map_err(ioerror)?;
-    let token = if let Some(f) = token_file.as_mut() {
+    let mut token = if let Some(f) = token_file.as_mut() {
         let mut token = String::new();
         (&mut *f)
             .take(8193)
@@ -1709,6 +2004,8 @@ fn run(args: Args) -> Result<()> {
         }
         f.seek(SeekFrom::Start(0)).map_err(ioerror)?;
         token.trim_end_matches(['\r', '\n']).to_owned()
+    } else if auth_mode == "anonymous" {
+        String::new()
     } else {
         env::var("DTFS_TOKEN").unwrap_or_default()
     };
@@ -1718,6 +2015,161 @@ fn run(args: Args) -> Result<()> {
         .cloned()
         .or_else(|| env::var("DTFS_ENDPOINT").ok())
         .unwrap_or_else(|| "http://127.0.0.1:9840".into());
+    let auth_timeout = Duration::from_secs(args.number("timeout-seconds", 30)?);
+
+    // v0.3.0 Logto OIDC Device Authorization & PAT lifecycle commands.
+    match command {
+        "login" => {
+            let prefix = args.opt("prefix", "/");
+            let readonly = bool_option(&args, "readonly")?;
+            let ttl_secs = match args.options.get("ttl") {
+                Some(raw) => dtfs_client::auth::parse_ttl_secs(raw)?,
+                None => dtfs_client::auth::DEFAULT_PAT_TTL_SECS,
+            };
+            let creds_path = dtfs_client::auth::default_credentials_path()?;
+            let cred = dtfs_client::auth::interactive_device_login(
+                &endpoint,
+                &prefix,
+                readonly,
+                ttl_secs,
+                args.options.get("oidc-issuer").map(String::as_str),
+                &creds_path,
+                auth_timeout,
+                print_device_auth_prompt,
+            )?;
+            if let Some(token_out) = args.options.get("token-out") {
+                let mut payload = cred.token.as_bytes().to_vec();
+                payload.push(b'\n');
+                dtfs_client::auth::write_secret_file_atomic(Path::new(token_out), &payload)?;
+            }
+            return output(json!({
+                "status": "authenticated",
+                "endpoint": cred.endpoint,
+                "prefix": cred.prefix,
+                "readonly": cred.readonly,
+                "token_id": cred.token_id,
+                "expires_at": cred.expires_at,
+                "subject": cred.subject,
+                "credentials_path": creds_path.display().to_string(),
+                "token_out": args.options.get("token-out"),
+            }));
+        }
+        "logout" => {
+            let creds_path = dtfs_client::auth::default_credentials_path()?;
+            let removed = dtfs_client::auth::remove_credential_atomic(&creds_path, &endpoint)?;
+            return output(json!({
+                "endpoint": dtfs_client::auth::normalize_endpoint_key(&endpoint),
+                "removed": removed,
+                "credentials_path": creds_path.display().to_string(),
+            }));
+        }
+        "whoami" => {
+            let bearer = resolve_bearer_token_with_store(&token, &endpoint)?;
+            let info = dtfs_client::auth::whoami(&endpoint, &bearer, auth_timeout)?;
+            return output(info);
+        }
+        "token" => {
+            let verb = args.word(1)?;
+            let bearer = resolve_bearer_token_with_store(&token, &endpoint)?;
+            return match verb {
+                "create" => {
+                    let prefix = args.opt("prefix", "/");
+                    let readonly = bool_option(&args, "readonly")?;
+                    let ttl_secs = match args.options.get("ttl") {
+                        Some(raw) => dtfs_client::auth::parse_ttl_secs(raw)?,
+                        None => dtfs_client::auth::DEFAULT_PAT_TTL_SECS,
+                    };
+                    let created = dtfs_client::auth::token_create(
+                        &endpoint,
+                        &bearer,
+                        &prefix,
+                        readonly,
+                        ttl_secs,
+                        args.options.get("name").map(String::as_str),
+                        auth_timeout,
+                    )?;
+                    if let (Some(token_out), Some(raw_tok)) = (
+                        args.options.get("token-out"),
+                        created.get("token").and_then(Value::as_str),
+                    ) {
+                        let mut payload = raw_tok.as_bytes().to_vec();
+                        payload.push(b'\n');
+                        dtfs_client::auth::write_secret_file_atomic(
+                            Path::new(token_out),
+                            &payload,
+                        )?;
+                    }
+                    output(created)
+                }
+                "list" => output(dtfs_client::auth::token_list(
+                    &endpoint,
+                    &bearer,
+                    auth_timeout,
+                )?),
+                "revoke" => {
+                    let token_id = args
+                        .options
+                        .get("token-id")
+                        .map(String::as_str)
+                        .or_else(|| args.words.get(2).map(String::as_str))
+                        .ok_or_else(|| {
+                            Error::new(
+                                libc::EINVAL,
+                                "token revoke requires TOKEN_ID (or --token-id)",
+                            )
+                        })?;
+                    output(dtfs_client::auth::token_revoke(
+                        &endpoint,
+                        &bearer,
+                        token_id,
+                        auth_timeout,
+                    )?)
+                }
+                other => Err(Error::new(
+                    libc::EINVAL,
+                    format!("token requires create, list, or revoke, not {other:?}"),
+                )),
+            };
+        }
+        _ => {}
+    }
+
+    // `dtfs mount --auth device`: reuse cached PAT covering `--root` or run interactive Device Flow.
+    let mut _ephemeral_device_token_file: Option<EphemeralTokenFile> = None;
+    if command == "mount" && auth_mode == "device" {
+        let mount_root = validate_mount_root(&args.opt("root", "/"))?;
+        let read_only = bool_option(&args, "read-only")?;
+        let creds_path = dtfs_client::auth::default_credentials_path()?;
+        let cred = match dtfs_client::auth::load_valid_credential_for_mount(
+            &creds_path,
+            &endpoint,
+            &mount_root,
+            !read_only,
+        )? {
+            Some(cached) => cached,
+            None => {
+                let ttl_secs = match args.options.get("ttl") {
+                    Some(raw) => dtfs_client::auth::parse_ttl_secs(raw)?,
+                    None => dtfs_client::auth::DEFAULT_PAT_TTL_SECS,
+                };
+                dtfs_client::auth::interactive_device_login(
+                    &endpoint,
+                    &mount_root,
+                    read_only,
+                    ttl_secs,
+                    args.options.get("oidc-issuer").map(String::as_str),
+                    &creds_path,
+                    auth_timeout,
+                    print_device_auth_prompt,
+                )?
+            }
+        };
+        token = cred.token;
+        if driver == "kernel" && token_file.is_none() {
+            let eph = EphemeralTokenFile::create(&token)?;
+            _ephemeral_device_token_file = Some(eph);
+        }
+    }
     if args.options.contains_key("data-transport") && (command != "mount" || driver != "fuse") {
         return Err(Error::new(
             libc::EINVAL,
@@ -1950,13 +2402,20 @@ fn run(args: Args) -> Result<()> {
         }
         let cache_disk = kernel_cache_disk_options(&args)?;
         kernel::ensure_registered()?;
-        let server = args.options.get("kernel-server").ok_or_else(|| {
-            Error::new(
-                libc::EINVAL,
-                "--kernel-server IPv4:port is required; HTTP port is not reused",
-            )
-        })?;
-        let server = kernel::endpoint(server)?;
+        let server = if local_server {
+            match args.options.get("kernel-server") {
+                Some(raw) => kernel::endpoint(raw)?,
+                None => std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            }
+        } else {
+            let raw = args.options.get("kernel-server").ok_or_else(|| {
+                Error::new(
+                    libc::EINVAL,
+                    "--kernel-server IPv4:port is required; HTTP port is not reused",
+                )
+            })?;
+            kernel::endpoint(raw)?
+        };
         let data_server = args
             .options
             .get("kernel-data-server")
@@ -2026,6 +2485,57 @@ fn run(args: Args) -> Result<()> {
             cache_disk,
             data_server,
             statfs_usage: args.options.get("statfs-usage").cloned(),
+            transport_local: local_server,
+            max_dirty_bytes: args
+                .options
+                .get("max-dirty-bytes")
+                .map(|_| args.number("max-dirty-bytes", 0))
+                .transpose()?,
+            max_cached_inodes: args
+                .options
+                .get("max-cached-inodes")
+                .map(|_| args.number("max-cached-inodes", 0))
+                .transpose()?,
+            max_open_files: args
+                .options
+                .get("max-open-files")
+                .map(|_| args.number("max-open-files", 0))
+                .transpose()?,
+            read_iops: args
+                .options
+                .get("max-read-iops")
+                .map(|_| args.number("max-read-iops", 0))
+                .transpose()?,
+            write_iops: args
+                .options
+                .get("max-write-iops")
+                .map(|_| args.number("max-write-iops", 0))
+                .transpose()?,
+            meta_iops: args
+                .options
+                .get("max-meta-iops")
+                .map(|_| args.number("max-meta-iops", 0))
+                .transpose()?,
+            read_bytes_per_sec: args
+                .options
+                .get("max-read-bps")
+                .map(|_| args.number("max-read-bps", 0))
+                .transpose()?,
+            write_bytes_per_sec: args
+                .options
+                .get("max-write-bps")
+                .map(|_| args.number("max-write-bps", 0))
+                .transpose()?,
+            quota_bytes: args
+                .options
+                .get("quota-bytes")
+                .map(|_| args.number("quota-bytes", 0))
+                .transpose()?,
+            quota_inodes: args
+                .options
+                .get("quota-files")
+                .map(|_| args.number("quota-files", 0))
+                .transpose()?,
             fsync_memory: match args.options.get("fsync").map(String::as_str) {
                 None => false,
                 Some("durable") => {
@@ -2088,11 +2598,12 @@ fn run(args: Args) -> Result<()> {
             Some(_) => args.number("cache-bytes", 0)?,
             None => kernel::default_cache_bytes_from_ram(args.number("cache-percent", 10)?)?,
         };
-        return kernel::mount(
+        let effective_token_file = token_file
+            .as_ref()
+            .or_else(|| _ephemeral_device_token_file.as_ref().map(|e| &e.file));
+        return kernel::mount_optional_token(
             server,
-            token_file
-                .as_ref()
-                .ok_or_else(|| Error::new(libc::EINVAL, "missing credential file"))?,
+            effective_token_file,
             root_ino,
             Path::new(args.word(1)?),
             &mount_options,
@@ -2212,7 +2723,6 @@ fn run(args: Args) -> Result<()> {
                 || args.options.contains_key("dirty-age-ms")
                 || args.options.contains_key("meta-batch")
                 || args.options.contains_key("report-fstype")
-                || args.options.contains_key("statfs-usage")
                 || args.options.contains_key("fsync")
             {
                 return Err(Error::new(
@@ -2308,9 +2818,12 @@ fn run(args: Args) -> Result<()> {
                     allow_other,
                     timeout_seconds,
                 )?;
-                let policy =
-                    prefetched_policy.or_else(|| client.rpc_idempotent("status", json!({})).ok());
-                if !args.options.contains_key("rpc-endpoint") {
+                let policy = if cfg.local_server_lib.is_some() {
+                    None
+                } else {
+                    prefetched_policy.or_else(|| client.rpc_idempotent("status", json!({})).ok())
+                };
+                if cfg.local_server_lib.is_none() && !args.options.contains_key("rpc-endpoint") {
                     let (resolved_rpc, rpc_warning) =
                         resolve_default_rpc_endpoint(None, &endpoint, policy.as_ref());
                     if let Some(warning) = rpc_warning {
@@ -3604,6 +4117,193 @@ fn main() {
 mod tests {
     use super::*;
     use base64::Engine as _;
+
+    #[test]
+    fn v030_login_token_local_mount_and_auth_args_parse_and_propagate() {
+        // 1. `dtfs login` with bare `--readonly` switch + `--ttl` + `--token-out` + `--oidc-issuer`.
+        let login = Args::parse(
+            [
+                "login",
+                "--endpoint",
+                "http://127.0.0.1:9840",
+                "--prefix",
+                "/datasets",
+                "--readonly",
+                "--ttl",
+                "14d",
+                "--token-out",
+                "/tmp/pat.tok",
+                "--oidc-issuer",
+                "https://auth.example.test/oidc",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(login.word(0).unwrap(), "login");
+        assert_eq!(login.opt("prefix", "/"), "/datasets");
+        assert!(bool_option(&login, "readonly").unwrap());
+        assert_eq!(login.opt("ttl", ""), "14d");
+        assert_eq!(login.opt("token-out", ""), "/tmp/pat.tok");
+        assert_eq!(login.opt("oidc-issuer", ""), "https://auth.example.test/oidc");
+
+        // 2. `dtfs token create/list/revoke`, `dtfs logout`, `dtfs whoami`.
+        let tok_create = Args::parse(
+            [
+                "token",
+                "create",
+                "--prefix",
+                "/ml",
+                "--readonly",
+                "--ttl",
+                "7d",
+                "--name",
+                "ci-reader",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(tok_create.word(0).unwrap(), "token");
+        assert_eq!(tok_create.word(1).unwrap(), "create");
+        assert!(bool_option(&tok_create, "readonly").unwrap());
+        assert_eq!(tok_create.opt("name", ""), "ci-reader");
+
+        let tok_revoke = Args::parse(
+            ["token", "revoke", "tok_abc123"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(tok_revoke.word(2).unwrap(), "tok_abc123");
+
+        // 3. `dtfs local-mount <MOUNTPOINT>` normalizes to `mount` + `--local-server=true`
+        //    and populates all FuseV2Config + clientd_config hard-limit / QoS / local-server fields!
+        let lm_raw = Args::parse(
+            [
+                "local-mount",
+                "/tmp/dtfs-local-mnt",
+                "--local-server-lib",
+                "/opt/dtfs/libdtfs_local_server.so",
+                "--allow-unverified-local-lib",
+                "--cache-dir",
+                "/tmp/dtfs-local-cache",
+                "--bos-config",
+                "/etc/dtfs/bos.json",
+                "--local-backend",
+                "/var/lib/dtfs/local-store",
+                "--local-admin-socket",
+                "/run/dtfs/local.sock",
+                "--statfs-usage",
+                "mount_root",
+                "--max-rss-bytes",
+                "1073741824",
+                "--max-dirty-bytes",
+                "536870912",
+                "--max-spill-bytes",
+                "268435456",
+                "--max-cached-inodes",
+                "32768",
+                "--max-open-files",
+                "4096",
+                "--max-read-iops",
+                "20000",
+                "--max-write-iops",
+                "10000",
+                "--max-meta-iops",
+                "50000",
+                "--max-read-bps",
+                "500000000",
+                "--max-write-bps",
+                "250000000",
+                "--quota-bytes",
+                "10737418240",
+                "--quota-files",
+                "100000",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let lm = normalize_cli_command(lm_raw).unwrap();
+        assert_eq!(lm.word(0).unwrap(), "mount");
+        assert_eq!(lm.word(1).unwrap(), "/tmp/dtfs-local-mnt");
+        assert!(bool_option(&lm, "local-server").unwrap());
+
+        #[cfg(feature = "fuse")]
+        {
+            assert!(matches!(
+                parse_fuse_engine_hint(&lm).unwrap(),
+                FuseEngineHint::ExplicitV2(dtfs_fuse::v2::data_plane::DataPlaneMode::Embedded)
+            ));
+            let cfg = build_fuse_v2_config(
+                &lm,
+                "http://127.0.0.1:9840",
+                dtfs_client::DEFAULT_RPC_ENDPOINT,
+                String::new(),
+                Path::new("/tmp/dtfs-local-mnt"),
+                dtfs_fuse::v2::data_plane::DataPlaneMode::Embedded,
+                false,
+                false,
+                30,
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.local_server_lib.as_deref(),
+                Some(Path::new("/opt/dtfs/libdtfs_local_server.so"))
+            );
+            assert!(cfg.allow_unverified_local_lib);
+            assert_eq!(cfg.statfs_usage, dtfs_fuse::v2::fs::StatfsUsageMode::MountRoot);
+            assert_eq!(cfg.max_rss_bytes, 1_073_741_824);
+            assert_eq!(cfg.clientd_config.max_rss_bytes, 1_073_741_824);
+            assert_eq!(cfg.clientd_config.max_dirty_bytes_total, 536_870_912);
+            assert_eq!(cfg.clientd_config.max_spill_bytes, 268_435_456);
+            assert_eq!(cfg.max_inodes, 32_768);
+            assert_eq!(cfg.max_pinned_inodes, 32_768);
+            assert_eq!(cfg.hard_max_pinned_inodes, 65_536);
+            assert_eq!(cfg.max_open_handles, 4_096);
+            assert_eq!(cfg.max_read_iops, 20_000);
+            assert_eq!(cfg.max_write_iops, 10_000);
+            assert_eq!(cfg.max_meta_iops, 50_000);
+            assert_eq!(cfg.max_read_bps, 500_000_000);
+            assert_eq!(cfg.max_write_bps, 250_000_000);
+            assert_eq!(cfg.clientd_config.max_read_iops, 20_000);
+            assert_eq!(cfg.clientd_config.max_write_iops, 10_000);
+            assert_eq!(cfg.clientd_config.max_meta_iops, 50_000);
+            assert_eq!(cfg.clientd_config.max_read_bytes_per_sec, 500_000_000);
+            assert_eq!(cfg.clientd_config.max_write_bytes_per_sec, 250_000_000);
+            assert_eq!(cfg.quota_bytes, 10_737_418_240);
+            assert_eq!(cfg.quota_files, 100_000);
+            assert_eq!(
+                cfg.clientd_config.local_backend.as_deref(),
+                Some("/var/lib/dtfs/local-store")
+            );
+            let local_json: Value =
+                serde_json::from_str(cfg.local_server_config_json.as_deref().unwrap()).unwrap();
+            assert_eq!(local_json["bos_config"], "/etc/dtfs/bos.json");
+            assert_eq!(local_json["local_backend"], "/var/lib/dtfs/local-store");
+            assert_eq!(local_json["admin_socket"], "/run/dtfs/local.sock");
+            assert_eq!(local_json["quota_bytes"], 10_737_418_240u64);
+            assert_eq!(local_json["quota_files"], 100_000u64);
+        }
+
+        // 4. `dtfs mount --auth device` parses cleanly and rejects unknown `--auth` values.
+        let mount_dev = Args::parse(
+            ["mount", "/tmp/mnt", "--auth", "device"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(mount_dev.opt("auth", ""), "device");
+        let bad_auth = Args::parse(
+            ["mount", "/tmp/mnt", "--auth", "bogus"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(run(bad_auth).unwrap_err().code, libc::EINVAL);
+    }
+
     #[test]
     fn du_df_options_parse_and_gate_on_their_own_flags() {
         // K-13/K-14 CLI surface: du/df accept their own options without a

@@ -16,7 +16,7 @@ use std::sync::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{watch, Semaphore},
 };
 
 static DTF1_ERR_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -132,6 +132,10 @@ pub async fn serve_listener(
     expected_token: Arc<String>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    let max_conns = engine.config().max_dtf1_connections.max(1);
+    let max_inflight = engine.config().max_dtf1_inflight.max(1);
+    let conn_sem = Arc::new(Semaphore::new(max_conns));
+    let inflight_sem = Arc::new(Semaphore::new(max_inflight));
     let mut conn_tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -150,13 +154,23 @@ pub async fn serve_listener(
                     }
                 };
                 while conn_tasks.try_join_next().is_some() {}
+                let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
+                    engine
+                        .metrics()
+                        .dtf1_conn_rejected_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    drop(stream);
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 let eng = Arc::clone(&engine);
                 let tok = Arc::clone(&expected_token);
+                let req_sem = Arc::clone(&inflight_sem);
                 let conn_shutdown = shutdown.clone();
                 conn_tasks.spawn(async move {
+                    let _conn_permit = conn_permit;
                     eng.metrics().active_connections.fetch_add(1, Ordering::Relaxed);
-                    handle_connection(stream, eng.clone(), tok, conn_shutdown).await;
+                    handle_connection(stream, eng.clone(), tok, req_sem, conn_shutdown).await;
                     eng.metrics().active_connections.fetch_sub(1, Ordering::Relaxed);
                 });
             }
@@ -175,6 +189,7 @@ async fn handle_connection(
     mut stream: TcpStream,
     engine: Arc<DataEngine>,
     expected_token: Arc<String>,
+    inflight_sem: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut authed = false;
@@ -240,6 +255,9 @@ async fn handle_connection(
                 Err(e) => Err(e),
             }
         } else {
+            let Ok(_inflight_permit) = inflight_sem.acquire().await else {
+                break;
+            };
             dispatch_authed(
                 &engine,
                 &req,

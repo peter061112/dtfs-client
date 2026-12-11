@@ -5,8 +5,10 @@ use crate::metrics::Metrics;
 use dtfs_proto_types::{direct::is_valid_digest, Error, Result};
 use std::{
     collections::{BTreeMap, HashMap},
+    ffi::CString,
     fs::{self, OpenOptions},
     io::Write,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -15,6 +17,42 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use tokio::sync::{watch, Semaphore};
+
+/// Filesystem free/total byte snapshot obtained via `statvfs(2)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsSpaceStats {
+    pub total_bytes: u64,
+    pub avail_bytes: u64,
+}
+
+/// Optional injectable `statvfs` provider for deterministic unit testing of low-space floors.
+pub type StatvfsProvider = Arc<dyn Fn(&Path) -> Option<FsSpaceStats> + Send + Sync>;
+
+const STATVFS_CACHE_TTL: Duration = Duration::from_secs(1);
+
+struct StatvfsCache {
+    cached: Option<(Instant, FsSpaceStats)>,
+}
+
+fn query_os_statvfs(path: &Path) -> Option<FsSpaceStats> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    let total_bytes = (st.f_blocks as u64).saturating_mul(frsize);
+    let avail_bytes = (st.f_bavail as u64).saturating_mul(frsize);
+    Some(FsSpaceStats {
+        total_bytes,
+        avail_bytes,
+    })
+}
 
 pub const MAX_DURABLE_DIGESTS: usize = crate::config::DEFAULT_DURABLE_LRU_MAX_DIGESTS;
 /// Per-entry metadata & allocator overhead charged to Tier-1 RAM Read LRU budget
@@ -239,6 +277,23 @@ impl RamLruState {
         self.used_bytes
     }
 
+    fn evict_to_bytes(&mut self, max_bytes: u64) -> u64 {
+        let mut evicted_any = false;
+        while !self.entries.is_empty() && self.used_bytes > max_bytes {
+            let Some((_, victim)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((_, _, vcost)) = self.entries.remove(&victim) {
+                self.used_bytes = self.used_bytes.saturating_sub(vcost);
+                evicted_any = true;
+            }
+        }
+        if evicted_any {
+            self.shrink_if_sparse();
+        }
+        self.used_bytes
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
         self.entries.shrink_to(0);
@@ -364,6 +419,27 @@ impl DiskIndexState {
         self.entries.insert(key.clone(), (size, seq));
         self.order.insert(seq, key);
         self.evict_to_budget(max_bytes, max_files)
+    }
+
+    /// Evict oldest LRU entries until at least `target_reclaim_bytes` have been freed
+    /// (or the index is empty). Returns `(evicted_keys, bytes_freed, remaining_used_bytes)`.
+    fn evict_at_least_bytes(&mut self, target_reclaim_bytes: u64) -> (Vec<DigestKey>, u64, u64) {
+        let mut evicted = Vec::new();
+        let mut freed = 0u64;
+        while freed < target_reclaim_bytes {
+            let Some((_, victim)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((vsize, _)) = self.entries.remove(&victim) {
+                self.used_bytes = self.used_bytes.saturating_sub(vsize);
+                freed = freed.saturating_add(vsize);
+                evicted.push(victim);
+            }
+        }
+        if !evicted.is_empty() {
+            self.shrink_if_sparse();
+        }
+        (evicted, freed, self.used_bytes)
     }
 
     fn set_max_files(&mut self, max_files: usize, max_bytes: u64) -> (Vec<DigestKey>, u64) {
@@ -546,9 +622,14 @@ impl Drop for DiskFlightLeader {
 
 pub struct CacheManager {
     cas_dir: PathBuf,
-    ram_max_bytes: u64,
+    base_ram_max_bytes: u64,
+    ram_max_bytes: AtomicU64,
     disk_max_bytes: u64,
     disk_max_files: AtomicUsize,
+    disk_min_free_bytes: AtomicU64,
+    disk_max_percent: AtomicU64,
+    statvfs_cache: Mutex<StatvfsCache>,
+    statvfs_provider: Mutex<Option<StatvfsProvider>>,
     ram: Mutex<RamLruState>,
     disk: Mutex<DiskIndexState>,
     disk_inflight: Arc<DiskFlightMap>,
@@ -676,9 +757,14 @@ impl CacheManager {
 
         Ok(Arc::new(Self {
             cas_dir,
-            ram_max_bytes,
+            base_ram_max_bytes: ram_max_bytes,
+            ram_max_bytes: AtomicU64::new(ram_max_bytes),
             disk_max_bytes,
             disk_max_files: AtomicUsize::new(disk_max_files),
+            disk_min_free_bytes: AtomicU64::new(0),
+            disk_max_percent: AtomicU64::new(100),
+            statvfs_cache: Mutex::new(StatvfsCache { cached: None }),
+            statvfs_provider: Mutex::new(None),
             ram: Mutex::new(RamLruState::new()),
             disk: Mutex::new(disk_state),
             disk_inflight: Arc::new(DiskFlightMap::new()),
@@ -691,6 +777,206 @@ impl CacheManager {
         }))
     }
 
+    /// Configure the hard NVMe free-space floor (`disk_cache_min_free_bytes`) and maximum
+    /// filesystem percentage (`disk_cache_max_percent`) enforced before CAS and spill writes.
+    pub fn set_disk_space_floor(&self, min_free_bytes: u64, max_percent: u32) {
+        self.disk_min_free_bytes
+            .store(min_free_bytes, Ordering::Relaxed);
+        self.disk_max_percent
+            .store(max_percent.clamp(1, 100) as u64, Ordering::Relaxed);
+        self.statvfs_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cached = None;
+    }
+
+    #[cfg(test)]
+    pub fn set_statvfs_provider_for_test(&self, provider: Option<StatvfsProvider>) {
+        *self
+            .statvfs_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = provider;
+        self.statvfs_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cached = None;
+    }
+
+    fn query_fs_space_fresh(&self) -> Option<FsSpaceStats> {
+        let provider = self
+            .statvfs_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let stats = if let Some(p) = provider {
+            p(&self.cas_dir)
+        } else {
+            query_os_statvfs(&self.cas_dir)
+        };
+        if let Some(st) = stats {
+            self.statvfs_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cached = Some((Instant::now(), st));
+        }
+        stats
+    }
+
+    /// Return cached (1s TTL) `statvfs(2)` snapshot for the cache filesystem.
+    pub fn query_fs_space(&self) -> Option<FsSpaceStats> {
+        if self
+            .statvfs_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return self.query_fs_space_fresh();
+        }
+        {
+            let guard = self.statvfs_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, st)) = guard.cached {
+                if ts.elapsed() < STATVFS_CACHE_TTL {
+                    return Some(st);
+                }
+            }
+        }
+        self.query_fs_space_fresh()
+    }
+
+    fn effective_disk_max_bytes(&self, fs_stats: Option<FsSpaceStats>) -> u64 {
+        let pct = self.disk_max_percent.load(Ordering::Relaxed);
+        if pct >= 100 {
+            return self.disk_max_bytes;
+        }
+        if pct == 0 {
+            return 0;
+        }
+        match fs_stats {
+            Some(st) => {
+                let pct_cap = ((st.total_bytes as u128).saturating_mul(pct as u128) / 100) as u64;
+                self.disk_max_bytes.min(pct_cap)
+            }
+            None => self.disk_max_bytes,
+        }
+    }
+
+    /// Check whether the NVMe cache filesystem currently satisfies `disk_cache_min_free_bytes`
+    /// for writing an additional `incoming_len` bytes of stage spill data.
+    pub fn has_stage_free_floor(&self, incoming_len: u64) -> bool {
+        let min_free = self.disk_min_free_bytes.load(Ordering::Relaxed);
+        if min_free == 0 {
+            return true;
+        }
+        let Some(st) = self.query_fs_space() else {
+            return true;
+        };
+        if st.avail_bytes >= min_free.saturating_add(incoming_len) {
+            return true;
+        }
+        // Try evicting clean CAS entries to reclaim space for foreground stage spill.
+        let deficit = min_free
+            .saturating_add(incoming_len)
+            .saturating_sub(st.avail_bytes);
+        let (tombstones, freed, used) = {
+            let mut guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+            let (evicted, freed, used) = guard.evict_at_least_bytes(deficit);
+            let tombs = rename_evicted_to_tombstones(&self.cas_dir, &evicted);
+            (tombs, freed, used)
+        };
+        if freed > 0 {
+            self.metrics.disk_cache_bytes.store(used, Ordering::Relaxed);
+            for tomb in tombstones {
+                let _ = fs::remove_file(tomb);
+            }
+            if let Some(fresh) = self.query_fs_space_fresh() {
+                return fresh.avail_bytes >= min_free.saturating_add(incoming_len);
+            }
+        }
+        false
+    }
+
+    /// Enforce `disk_cache_min_free_bytes` and `disk_cache_max_percent` before admitting a new
+    /// CAS object. Evicts oldest LRU CAS entries if possible; returns `None` (skipping CAS
+    /// admission cleanly without failing foreground IO) if still below the free-space floor.
+    async fn ensure_cas_space_or_skip(&self, incoming_len: u64) -> Option<u64> {
+        let fs_stats = self.query_fs_space();
+        let eff_max = self.effective_disk_max_bytes(fs_stats);
+        if eff_max == 0 || incoming_len > eff_max {
+            self.metrics
+                .cas_skipped_low_free_total
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let min_free = self.disk_min_free_bytes.load(Ordering::Relaxed);
+        if min_free == 0 {
+            return Some(eff_max);
+        }
+        let Some(st) = fs_stats else {
+            return Some(eff_max);
+        };
+        let required_avail = min_free.saturating_add(incoming_len);
+        if st.avail_bytes >= required_avail {
+            return Some(eff_max);
+        }
+        let deficit = required_avail.saturating_sub(st.avail_bytes);
+        let (tombstones, freed, used) = {
+            let mut guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+            let (evicted, freed, used) = guard.evict_at_least_bytes(deficit);
+            let tombs = rename_evicted_to_tombstones(&self.cas_dir, &evicted);
+            (tombs, freed, used)
+        };
+        if !tombstones.is_empty() {
+            self.metrics.disk_cache_bytes.store(used, Ordering::Relaxed);
+            let _ = tokio::task::spawn_blocking(move || {
+                for tomb in tombstones {
+                    let _ = fs::remove_file(tomb);
+                }
+            })
+            .await;
+        }
+        if freed > 0 {
+            if let Some(fresh) = self.query_fs_space_fresh() {
+                if fresh.avail_bytes >= required_avail {
+                    return Some(self.effective_disk_max_bytes(Some(fresh)));
+                }
+            }
+        }
+        self.metrics
+            .cas_skipped_low_free_total
+            .fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    /// Halve the Tier-1 RAM Read LRU budget (RSS soft pressure >= 80%) and immediately evict
+    /// excess entries down to the reduced ceiling.
+    pub fn halve_ram_cache(&self) {
+        let halved = self.base_ram_max_bytes / 2;
+        self.ram_max_bytes.store(halved, Ordering::Relaxed);
+        let used = self
+            .ram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict_to_bytes(halved);
+        self.metrics.ram_cache_bytes.store(used, Ordering::Relaxed);
+    }
+
+    /// Restore the Tier-1 RAM Read LRU budget to its configured baseline after RSS pressure clears.
+    pub fn restore_ram_cache_limit(&self) {
+        self.ram_max_bytes
+            .store(self.base_ram_max_bytes, Ordering::Relaxed);
+    }
+
+    /// Drop all clean Tier-1 RAM Read LRU entries immediately (RSS hard pressure >= 92%).
+    /// Never touches dirty write state or Tier-3 NVMe CAS files.
+    pub fn drop_ram_cache_only(&self) {
+        self.ram.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.metrics.ram_cache_bytes.store(0, Ordering::Relaxed);
+    }
+
+    pub fn current_ram_max_bytes(&self) -> u64 {
+        self.ram_max_bytes.load(Ordering::Relaxed)
+    }
+
     pub fn cas_dir(&self) -> &Path {
         &self.cas_dir
     }
@@ -698,7 +984,7 @@ impl CacheManager {
     /// Lightweight check whether `digest` is currently present in Tier-1 RAM Read LRU
     /// without mutating LRU order or hit counters (used by lookahead prefetch).
     pub fn is_cached_in_ram(&self, digest: &str) -> bool {
-        if self.ram_max_bytes == 0 || !is_valid_digest(digest) {
+        if self.ram_max_bytes.load(Ordering::Relaxed) == 0 || !is_valid_digest(digest) {
             return false;
         }
         let key = DigestKey::from_digest(digest);
@@ -860,7 +1146,7 @@ impl CacheManager {
     }
 
     fn get_ram_key(&self, key: &DigestKey) -> Option<Arc<Vec<u8>>> {
-        if self.ram_max_bytes == 0 {
+        if self.ram_max_bytes.load(Ordering::Relaxed) == 0 {
             return None;
         }
         self.ram
@@ -870,19 +1156,20 @@ impl CacheManager {
     }
 
     fn put_ram_key(&self, key: DigestKey, data: Arc<Vec<u8>>) {
-        if self.ram_max_bytes == 0 {
+        let max_bytes = self.ram_max_bytes.load(Ordering::Relaxed);
+        if max_bytes == 0 {
             return;
         }
         let used = self
             .ram
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .put(key, data, self.ram_max_bytes);
+            .put(key, data, max_bytes);
         self.metrics.ram_cache_bytes.store(used, Ordering::Relaxed);
     }
 
     pub fn get_ram(&self, digest: &str) -> Option<Arc<Vec<u8>>> {
-        if self.ram_max_bytes == 0 {
+        if self.ram_max_bytes.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let key = DigestKey::from_digest(digest);
@@ -890,7 +1177,7 @@ impl CacheManager {
     }
 
     pub fn put_ram(&self, digest: String, data: Arc<Vec<u8>>) {
-        if self.ram_max_bytes == 0 || !is_valid_digest(&digest) {
+        if self.ram_max_bytes.load(Ordering::Relaxed) == 0 || !is_valid_digest(&digest) {
             return;
         }
         self.put_ram_key(DigestKey::from_digest(&digest), data);
@@ -899,14 +1186,15 @@ impl CacheManager {
     /// Batch-populate Tier-1 RAM Read LRU under a single mutex acquisition (eliminates
     /// per-chunk lock contention on large 4 KiB small-file flush waves).
     pub fn put_ram_batch(&self, items: impl IntoIterator<Item = (String, Arc<Vec<u8>>)>) {
-        if self.ram_max_bytes == 0 {
+        let max_bytes = self.ram_max_bytes.load(Ordering::Relaxed);
+        if max_bytes == 0 {
             return;
         }
         let mut guard = self.ram.lock().unwrap_or_else(|e| e.into_inner());
         let mut used = guard.used_bytes;
         for (digest, data) in items {
             if is_valid_digest(&digest) {
-                used = guard.put(DigestKey::from_digest(&digest), data, self.ram_max_bytes);
+                used = guard.put(DigestKey::from_digest(&digest), data, max_bytes);
             }
         }
         drop(guard);
@@ -965,11 +1253,14 @@ impl CacheManager {
         if self.drop_epoch.load(Ordering::Acquire) != epoch_at_start {
             return;
         }
+        let len = data.len() as u64;
+        let Some(eff_disk_max) = self.ensure_cas_space_or_skip(len).await else {
+            return;
+        };
         let bucket_byte = u8::from_str_radix(&digest[0..2], 16).unwrap_or(0);
         let need_mkdir = !self.bucket_dirs_ready[bucket_byte as usize].load(Ordering::Relaxed);
         let target_path = cas_path(&self.cas_dir, &digest);
         let data_clone = Arc::clone(&data);
-        let len = data.len() as u64;
         let write_ok = tokio::task::spawn_blocking(move || -> bool {
             let Some(parent) = target_path.parent() else {
                 return false;
@@ -1013,7 +1304,7 @@ impl CacheManager {
                 };
                 (tombs, None)
             } else {
-                let (evicted, used) = guard.insert(key, len, self.disk_max_bytes);
+                let (evicted, used) = guard.insert(key, len, eff_disk_max);
                 let tombs = rename_evicted_to_tombstones(&self.cas_dir, &evicted);
                 (tombs, Some(used))
             }
@@ -1073,11 +1364,14 @@ impl CacheManager {
         if self.drop_epoch.load(Ordering::Acquire) != epoch_at_start {
             return;
         }
+        let len = data.len() as u64;
+        let Some(eff_disk_max) = self.ensure_cas_space_or_skip(len).await else {
+            return;
+        };
         let bucket_byte = u8::from_str_radix(&digest[0..2], 16).unwrap_or(0);
         let need_mkdir = !self.bucket_dirs_ready[bucket_byte as usize].load(Ordering::Relaxed);
         let target_path = cas_path(&self.cas_dir, &digest);
         let data_clone = Arc::clone(&data);
-        let len = data.len() as u64;
         let write_ok = tokio::task::spawn_blocking(move || -> bool {
             let Some(parent) = target_path.parent() else {
                 return false;
@@ -1123,7 +1417,7 @@ impl CacheManager {
                 };
                 (tombs, None)
             } else {
-                let (evicted, used) = guard.insert(key, len, self.disk_max_bytes);
+                let (evicted, used) = guard.insert(key, len, eff_disk_max);
                 let tombs = rename_evicted_to_tombstones(&self.cas_dir, &evicted);
                 (tombs, Some(used))
             }
@@ -1293,7 +1587,7 @@ impl CacheManager {
 
     /// Synchronous Tier-1 RAM LRU lookup (zero copy, returns cloned `Arc<Vec<u8>>`).
     pub fn get_ram_sync(&self, digest: &str) -> Option<Arc<Vec<u8>>> {
-        if self.ram_max_bytes == 0 || !is_valid_digest(digest) {
+        if self.ram_max_bytes.load(Ordering::Relaxed) == 0 || !is_valid_digest(digest) {
             return None;
         }
         let key = DigestKey::from_digest(digest);
@@ -1311,7 +1605,7 @@ impl CacheManager {
         if iter.peek().is_none() {
             return Some(HashMap::new());
         }
-        if self.ram_max_bytes == 0 {
+        if self.ram_max_bytes.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let mut guard = self.ram.lock().unwrap_or_else(|e| e.into_inner());
@@ -1867,6 +2161,67 @@ mod tests {
             0,
             "P1-12: disk_max_files=0 with concurrent in-flight writes must leave ZERO orphan files"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cas_min_free_bytes_and_max_percent_evict_or_skip_gracefully() {
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-cache-min-free-{}-{}",
+            std::process::id(),
+            CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let metrics = Arc::new(Metrics::default());
+        let cache = CacheManager::open(&dir, 4 * 1024 * 1024, 1024 * 1024, Arc::clone(&metrics))
+            .unwrap();
+        // Enforce 1 MiB min free floor and 50% max filesystem percent.
+        cache.set_disk_space_floor(1024 * 1024, 50);
+
+        let sim_avail = Arc::new(AtomicU64::new(4 * 1024 * 1024));
+        let sim_total = 16 * 1024 * 1024u64;
+        {
+            let avail_ref = Arc::clone(&sim_avail);
+            cache.set_statvfs_provider_for_test(Some(Arc::new(move |_| {
+                Some(FsSpaceStats {
+                    total_bytes: sim_total,
+                    avail_bytes: avail_ref.load(Ordering::Relaxed),
+                })
+            })));
+        }
+
+        // With 4 MiB avail (>= 1 MiB floor), CAS admission succeeds.
+        let p1 = Arc::new(vec![0xAAu8; 8192]);
+        let d1 = sha256_hex(&p1);
+        cache.put_ram_and_disk(d1.clone(), Arc::clone(&p1)).await;
+        assert!(cache.is_cached_on_disk(&d1));
+        assert_eq!(metrics.cas_skipped_low_free_total.load(Ordering::Relaxed), 0);
+
+        // Drop simulated free space well below min_free_bytes (512 KiB < 1 MiB):
+        // existing CAS entry is evicted in an attempt to reclaim space, and because free space
+        // remains below floor, the new CAS write is gracefully skipped (no IO error, RAM still populated!).
+        sim_avail.store(512 * 1024, Ordering::Relaxed);
+        let p2 = Arc::new(vec![0xBBu8; 8192]);
+        let d2 = sha256_hex(&p2);
+        cache.put_ram_and_disk(d2.clone(), Arc::clone(&p2)).await;
+        assert!(
+            cache.is_cached_in_ram(&d2),
+            "foreground RAM cache must still succeed when CAS is skipped"
+        );
+        assert!(
+            !cache.is_cached_on_disk(&d2),
+            "CAS admission must be skipped when below disk_cache_min_free_bytes"
+        );
+        assert_eq!(cache.disk_entry_count(), 0);
+        assert!(metrics.cas_skipped_low_free_total.load(Ordering::Relaxed) >= 1);
+
+        // Verify RSS soft-pressure halving and hard-pressure drop.
+        cache.halve_ram_cache();
+        assert_eq!(cache.current_ram_max_bytes(), 2 * 1024 * 1024);
+        cache.restore_ram_cache_limit();
+        assert_eq!(cache.current_ram_max_bytes(), 4 * 1024 * 1024);
+        cache.drop_ram_cache_only();
+        assert_eq!(cache.ram_entry_count(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

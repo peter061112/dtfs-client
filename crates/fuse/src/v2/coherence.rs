@@ -25,9 +25,10 @@ use super::metrics::FuseV2Metrics;
 use dtfs_proto_types::direct::{
     CoherenceAckReply, CoherenceAckRequest, CoherenceClientKind, CoherenceEvent,
     CoherenceEventKind, CoherenceEventsReply, CoherenceLeaseReply, CoherenceLeaseRequest,
-    CoherenceMode as WireCoherenceMode, COHERENCE_ACK_PATH, COHERENCE_EVENTS_PATH,
-    COHERENCE_HEARTBEAT_PATH, COHERENCE_LEASE_PATH, COHERENCE_STREAM_PATH,
+    CoherenceMode as WireCoherenceMode, EffectiveMountPolicy, QuotaHeadroom, COHERENCE_ACK_PATH,
+    COHERENCE_EVENTS_PATH, COHERENCE_HEARTBEAT_PATH, COHERENCE_LEASE_PATH, COHERENCE_STREAM_PATH,
 };
+use serde::Serialize;
 use dtfs_proto_types::{Error, Result};
 use std::collections::HashSet;
 use std::future::Future;
@@ -59,6 +60,20 @@ pub trait CoherenceTarget: Send + Sync + 'static {
     fn promote_single_writer(&self);
     fn apply_remote_invalidation(&self, ino: u64, parent_ino: Option<u64>, name: Option<&str>);
     fn apply_full_resync(&self);
+
+    /// Drain up to `max` deduplicated lazy-relatime touched inodes to piggyback on heartbeat.
+    fn drain_touched_inos(&self, _max: usize) -> Vec<u64> {
+        Vec::new()
+    }
+
+    /// Hot-reload server-pushed effective QoS/mount policy (`EffectiveMountPolicy`).
+    fn apply_effective_policy(&self, _policy: &EffectiveMountPolicy) {}
+
+    /// Update local quota headroom snapshot pushed by `dtfs-server` (`QuotaHeadroom`).
+    fn update_quota_headroom(&self, _headroom: &QuotaHeadroom) {}
+
+    /// Fence mount with `EACCES` and initiate unmount when PAT/token is revoked (`AuthRevoked`).
+    fn on_auth_revoked(&self) {}
 }
 
 /// Configuration for the FUSE v2 coherence client.
@@ -258,13 +273,25 @@ impl CoherenceClient {
             .build()
             .map_err(|e| Error::new(libc::EIO, format!("coherence stream http init: {e}")))?;
 
-        let auth_header = format!("Bearer {}", cfg.token);
+        let auth_header = if cfg.token.trim().is_empty() {
+            String::new()
+        } else {
+            format!("Bearer {}", cfg.token)
+        };
         Ok(Self {
             cfg,
             auth_header,
             control_http,
             stream_http,
         })
+    }
+
+    fn with_auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.auth_header.is_empty() {
+            rb
+        } else {
+            rb.header("authorization", &self.auth_header)
+        }
     }
 
     pub fn config(&self) -> &CoherenceClientConfig {
@@ -285,9 +312,7 @@ impl CoherenceClient {
         let mut last_err = String::new();
         for attempt in 0..3usize {
             match self
-                .control_http
-                .post(&url)
-                .header("authorization", &self.auth_header)
+                .with_auth(self.control_http.post(&url))
                 .json(&req)
                 .send()
                 .await
@@ -322,20 +347,40 @@ impl CoherenceClient {
 
     /// Send a lease heartbeat (`POST /api/v1/coherence/heartbeat`).
     pub async fn heartbeat(&self) -> std::result::Result<CoherenceLeaseReply, HttpCallError> {
-        let req = CoherenceLeaseRequest {
-            mount_id: self.cfg.mount_id,
-            root_ino: self.cfg.root_ino,
-            client_kind: CoherenceClientKind::Fuse,
-            wants_single_writer: self.cfg.wants_single_writer,
-            lease_ttl_secs: self.cfg.lease_ttl_secs.clamp(15, 300),
-            release: false,
+        self.heartbeat_with_touched(Vec::new()).await
+    }
+
+    /// Send a lease heartbeat (`POST /api/v1/coherence/heartbeat`) piggybacking up to 512
+    /// deduplicated lazy-relatime `touched_inos`.
+    pub async fn heartbeat_with_touched(
+        &self,
+        mut touched_inos: Vec<u64>,
+    ) -> std::result::Result<CoherenceLeaseReply, HttpCallError> {
+        #[derive(Serialize)]
+        struct HeartbeatBody {
+            #[serde(flatten)]
+            base: CoherenceLeaseRequest,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            touched_inos: Vec<u64>,
+        }
+        if touched_inos.len() > 512 {
+            touched_inos.truncate(512);
+        }
+        let body = HeartbeatBody {
+            base: CoherenceLeaseRequest {
+                mount_id: self.cfg.mount_id,
+                root_ino: self.cfg.root_ino,
+                client_kind: CoherenceClientKind::Fuse,
+                wants_single_writer: self.cfg.wants_single_writer,
+                lease_ttl_secs: self.cfg.lease_ttl_secs.clamp(15, 300),
+                release: false,
+            },
+            touched_inos,
         };
         let url = format!("{}{COHERENCE_HEARTBEAT_PATH}", self.cfg.control_base_url);
         let resp = self
-            .control_http
-            .post(&url)
-            .header("authorization", &self.auth_header)
-            .json(&req)
+            .with_auth(self.control_http.post(&url))
+            .json(&body)
             .send()
             .await
             .map_err(|e| HttpCallError::Transport(e.to_string()))?;
@@ -357,9 +402,7 @@ impl CoherenceClient {
         let mut last_err = HttpCallError::Transport("ack failed".to_owned());
         for attempt in 0..2usize {
             let fut = self
-                .control_http
-                .post(&url)
-                .header("authorization", &self.auth_header)
+                .with_auth(self.control_http.post(&url))
                 .timeout(RECALL_ACK_TIMEOUT)
                 .json(&req)
                 .send();
@@ -386,9 +429,7 @@ impl CoherenceClient {
             self.cfg.control_base_url, self.cfg.mount_id
         );
         let resp = self
-            .control_http
-            .get(&url)
-            .header("authorization", &self.auth_header)
+            .with_auth(self.control_http.get(&url))
             .send()
             .await
             .map_err(|e| HttpCallError::Transport(e.to_string()))?;
@@ -408,9 +449,7 @@ impl CoherenceClient {
         let url = format!("{}{COHERENCE_LEASE_PATH}", self.cfg.control_base_url);
         let _ = tokio::time::timeout(
             RELEASE_LEASE_TIMEOUT,
-            self.control_http
-                .post(&url)
-                .header("authorization", &self.auth_header)
+            self.with_auth(self.control_http.post(&url))
                 .timeout(RELEASE_LEASE_TIMEOUT)
                 .json(&req)
                 .send(),
@@ -636,6 +675,12 @@ impl SharedCoherenceState {
         target: &T,
         reply: &CoherenceLeaseReply,
     ) {
+        if let Some(ref policy) = reply.policy {
+            target.apply_effective_policy(policy);
+        }
+        if let Some(ref headroom) = reply.quota_headroom {
+            target.update_quota_headroom(headroom);
+        }
         if reply.recall_pending {
             self.handle_recall(target, reply.lease_epoch).await;
         } else {
@@ -810,12 +855,31 @@ impl SharedCoherenceState {
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
-            CoherenceEventKind::PolicyChanged | CoherenceEventKind::AuthRevoked => {
+            CoherenceEventKind::PolicyChanged => {
                 if ev.target_mount_id == 0 || ev.target_mount_id == mount_id {
                     target
                         .metrics()
                         .coherence_events_total
                         .fetch_add(1, Ordering::Relaxed);
+                    // Trigger immediate heartbeat refresh to pull the updated EffectiveMountPolicy
+                    // and QuotaHeadroom pushed by the server.
+                    if let Ok(reply) = self.client.heartbeat().await {
+                        if let Some(ref policy) = reply.policy {
+                            target.apply_effective_policy(policy);
+                        }
+                        if let Some(ref headroom) = reply.quota_headroom {
+                            target.update_quota_headroom(headroom);
+                        }
+                    }
+                }
+            }
+            CoherenceEventKind::AuthRevoked => {
+                if ev.target_mount_id == 0 || ev.target_mount_id == mount_id {
+                    target
+                        .metrics()
+                        .coherence_events_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    target.on_auth_revoked();
                 }
             }
         }
@@ -1017,8 +1081,12 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                 break;
             }
 
-            let Some(hb_res) =
-                run_until_shutdown(&mut hb_shutdown, hb_shared.client.heartbeat()).await
+            let touched = hb_target.drain_touched_inos(512);
+            let Some(hb_res) = run_until_shutdown(
+                &mut hb_shutdown,
+                hb_shared.client.heartbeat_with_touched(touched),
+            )
+            .await
             else {
                 break;
             };
@@ -1066,6 +1134,11 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                     {
                         last_hb_ok = tokio::time::Instant::now();
                     }
+                }
+                Err(HttpCallError::HttpStatus(401 | 403, _)) => {
+                    // PAT/token revoked or unauthorized: fence mount with EACCES immediately.
+                    hb_target.on_auth_revoked();
+                    break;
                 }
                 Err(HttpCallError::Unsupported(_)) => {
                     // Endpoint genuinely unsupported (405/501): demote safely and retry later
@@ -1154,9 +1227,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                         STREAM_SEND_TIMEOUT,
                         st_shared
                             .client
-                            .stream_http
-                            .get(&stream_url)
-                            .header("authorization", &st_shared.client.auth_header)
+                            .with_auth(st_shared.client.stream_http.get(&stream_url))
                             .send(),
                     ) => res,
                 };
@@ -1544,6 +1615,11 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                         let wait = backoff;
                         backoff = (backoff * 2).min(RECONNECT_BACKOFF_MAX);
                         wait
+                    }
+                    Err(HttpCallError::HttpStatus(401 | 403, _)) => {
+                        // PAT/token revoked or unauthorized: fence mount with EACCES immediately.
+                        st_target.on_auth_revoked();
+                        break;
                     }
                     Err(HttpCallError::Unsupported(_)) => {
                         st_target

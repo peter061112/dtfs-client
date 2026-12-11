@@ -401,6 +401,34 @@ impl DirectDataPlane {
         }
     }
 
+    /// Forward RSS Soft pressure (>= 80%) to the embedded data plane (halves RAM/pack caches + flush).
+    pub fn apply_rss_pressure_soft(&self, first_entry: bool) {
+        if let Self::Embedded(eng) = self {
+            eng.apply_rss_pressure_soft(first_entry);
+        }
+    }
+
+    /// Forward RSS Hard pressure (>= 92%) to the embedded data plane (drops clean caches + backpressure).
+    pub fn apply_rss_pressure_hard(&self, first_entry: bool) {
+        if let Self::Embedded(eng) = self {
+            eng.apply_rss_pressure_hard(first_entry);
+        }
+    }
+
+    /// Release RSS Hard write backpressure (Hard -> Soft transition < 88%).
+    pub fn release_rss_hard_backpressure(&self) {
+        if let Self::Embedded(eng) = self {
+            eng.release_rss_hard_backpressure();
+        }
+    }
+
+    /// Recover embedded data-plane caches back to baseline after RSS drops below 72%.
+    pub fn recover_rss_normal(&self) {
+        if let Self::Embedded(eng) = self {
+            eng.recover_rss_normal();
+        }
+    }
+
     /// Final unmount flush barrier.
     pub async fn endmount(&self) -> Result<()> {
         match self {

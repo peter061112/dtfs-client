@@ -242,20 +242,39 @@ enum Failure {
     },
 }
 
-/// Synchronous facade over a gRPC connection pool. Clones share the runtime,
-/// the connections and the in-flight permit budget, so any number of FUSE
-/// worker threads can issue RPCs in parallel across multiple TCP connections.
+/// Transport backing a [`FuseClient`]: either a pooled HTTP/2 gRPC channel set
+/// (`Grpc`) or a zero-copy in-process `libdtfs_local_server.so` C-ABI instance (`LocalFfi`).
+#[derive(Clone)]
+pub enum FuseTransport {
+    Grpc(Arc<Inner>),
+    LocalFfi(Arc<crate::local_ffi::LocalServerFfi>),
+}
+
+/// Synchronous & async facade over a gRPC connection pool or an in-process
+/// `libdtfs_local_server.so` FFI instance. Clones share the underlying
+/// transport, connection pool, and in-flight permit budget.
 #[derive(Clone)]
 pub struct FuseClient {
-    inner: Arc<Inner>,
+    transport: FuseTransport,
+    claim_mount: Arc<AtomicU64>,
+    timeout: Duration,
 }
 
 impl std::fmt::Debug for FuseClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FuseClient")
-            .field("timeout", &self.inner.timeout)
-            .field("permits", &self.inner.permits.available_permits())
-            .finish_non_exhaustive()
+        match &self.transport {
+            FuseTransport::Grpc(inner) => f
+                .debug_struct("FuseClient")
+                .field("transport", &"grpc")
+                .field("timeout", &self.timeout)
+                .field("permits", &inner.permits.available_permits())
+                .finish_non_exhaustive(),
+            FuseTransport::LocalFfi(_) => f
+                .debug_struct("FuseClient")
+                .field("transport", &"local_ffi")
+                .field("timeout", &self.timeout)
+                .finish_non_exhaustive(),
+        }
     }
 }
 
@@ -284,7 +303,7 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
-struct Inner {
+pub struct Inner {
     /// Owned runtime created by `FuseClient::connect`; `None` when sharing an
     /// external Tokio runtime via `FuseClient::connect_with_handle`.
     owned_runtime: Option<tokio::runtime::Runtime>,
@@ -295,7 +314,6 @@ struct Inner {
     /// A3-26 / v0.3: the claim mount id this client's handles and mutations
     /// belong to (0 until registered); attached to Open/CreateOpen/Tmpfile
     /// fields and every RPC's `x-dtfs-mount` metadata header.
-    claim_mount: Arc<AtomicU64>,
     claim_mount_header:
         Arc<std::sync::RwLock<Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>>>,
     permits: Arc<Semaphore>,
@@ -409,23 +427,73 @@ impl FuseClient {
             claim_mount: Arc::clone(&claim_mount),
             claim_mount_header: Arc::clone(&claim_mount_header),
         };
+        let inner = Arc::new(Inner {
+            owned_runtime,
+            handle,
+            endpoint,
+            bearer,
+            claim_mount_header,
+            permits: Arc::new(Semaphore::new(concurrency)),
+            concurrency,
+            connections: pool,
+            active_connections: AtomicUsize::new(initial_connections),
+            scale_lock: std::sync::Mutex::new(()),
+            timeout,
+            base: Instant::now(),
+        });
         Ok(Self {
-            inner: Arc::new(Inner {
-                owned_runtime,
-                handle,
-                endpoint,
-                bearer,
-                claim_mount,
-                claim_mount_header,
-                permits: Arc::new(Semaphore::new(concurrency)),
-                concurrency,
-                connections: pool,
-                active_connections: AtomicUsize::new(initial_connections),
-                scale_lock: std::sync::Mutex::new(()),
-                timeout,
-                base: Instant::now(),
-            }),
+            transport: FuseTransport::Grpc(inner),
+            claim_mount,
+            timeout,
         })
+    }
+
+    /// Construct a zero-copy in-process `FuseClient` backed directly by
+    /// `libdtfs_local_server.so` (`FuseTransport::LocalFfi`) with zero TCP,
+    /// HTTP/2, or protobuf serialization overhead.
+    pub fn from_local_ffi(ffi: Arc<crate::local_ffi::LocalServerFfi>) -> Self {
+        Self {
+            transport: FuseTransport::LocalFfi(ffi),
+            claim_mount: Arc::new(AtomicU64::new(0)),
+            timeout: Duration::from_secs(30),
+        }
+    }
+
+    /// Returns the active [`FuseTransport`].
+    pub fn transport(&self) -> &FuseTransport {
+        &self.transport
+    }
+
+    /// Returns `true` when backed by an in-process `libdtfs_local_server.so` handle.
+    pub fn is_local_ffi(&self) -> bool {
+        matches!(self.transport, FuseTransport::LocalFfi(_))
+    }
+
+    /// Returns the underlying `LocalServerFfi` handle when in `LocalFfi` mode.
+    pub fn local_ffi(&self) -> Option<&Arc<crate::local_ffi::LocalServerFfi>> {
+        match &self.transport {
+            FuseTransport::LocalFfi(ffi) => Some(ffi),
+            FuseTransport::Grpc(_) => None,
+        }
+    }
+
+    #[inline]
+    fn grpc_inner(&self) -> Result<&Arc<Inner>> {
+        match &self.transport {
+            FuseTransport::Grpc(inner) => Ok(inner),
+            FuseTransport::LocalFfi(_) => Err(Error::new(
+                libc::ENOSYS,
+                "gRPC-only operation unsupported in local-ffi mode",
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    fn test_grpc_inner(&self) -> &Arc<Inner> {
+        match &self.transport {
+            FuseTransport::Grpc(inner) => inner,
+            FuseTransport::LocalFfi(_) => panic!("expected Grpc transport in test"),
+        }
     }
 
     /// Connect a pool of `connections` independent HTTP/2 channels. RPCs are
@@ -495,7 +563,7 @@ impl FuseClient {
     }
 
     pub fn timeout(&self) -> Duration {
-        self.inner.timeout
+        self.timeout
     }
 
     /// Register the claim mount id (set by `ClaimLease::acquire`); from then
@@ -503,51 +571,63 @@ impl FuseClient {
     /// pre-parsed `x-dtfs-mount` metadata header so the server enforces strict
     /// claims and leases opened handles to this mount (A3-26 / v0.3).
     pub fn set_claim_mount(&self, mount: u64) {
-        let header = if mount == 0 {
-            None
-        } else {
-            Some(
-                mount
-                    .to_string()
-                    .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
-                    .expect("u64 decimal string is valid ASCII metadata"),
-            )
-        };
-        let mut guard = self
-            .inner
-            .claim_mount_header
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
-        *guard = header;
-        self.inner.claim_mount.store(mount, Ordering::Release);
+        if let FuseTransport::Grpc(inner) = &self.transport {
+            let header = if mount == 0 {
+                None
+            } else {
+                Some(
+                    mount
+                        .to_string()
+                        .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
+                        .expect("u64 decimal string is valid ASCII metadata"),
+                )
+            };
+            let mut guard = inner
+                .claim_mount_header
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *guard = header;
+        }
+        self.claim_mount.store(mount, Ordering::Release);
     }
 
     /// Currently registered claim mount id (`0` if unclaimed).
     pub fn claim_mount(&self) -> u64 {
-        self.inner.claim_mount.load(Ordering::Acquire)
+        self.claim_mount.load(Ordering::Acquire)
     }
 
     /// Configured cap of in-flight metadata RPCs.
     pub fn concurrency(&self) -> usize {
-        self.inner.concurrency
+        match &self.transport {
+            FuseTransport::Grpc(inner) => inner.concurrency,
+            FuseTransport::LocalFfi(_) => DEFAULT_RPC_CONCURRENCY,
+        }
     }
 
     /// Configured maximum number of pooled gRPC connections.
     pub fn connections(&self) -> usize {
-        self.inner.connections.len()
+        match &self.transport {
+            FuseTransport::Grpc(inner) => inner.connections.len(),
+            FuseTransport::LocalFfi(_) => 0,
+        }
     }
 
     /// Number of HTTP/2 connections currently opened in the pool.
     pub fn active_connections(&self) -> usize {
-        self.inner.active_connections.load(Ordering::Acquire)
+        match &self.transport {
+            FuseTransport::Grpc(inner) => inner.active_connections.load(Ordering::Acquire),
+            FuseTransport::LocalFfi(_) => 0,
+        }
     }
 
     fn grpc_on(&self, channel: Channel) -> Grpc {
-        pb::fuse_client::FuseClient::with_interceptor(channel, self.inner.bearer.clone())
+        let inner = self.grpc_inner().expect("grpc_on called in grpc mode");
+        pb::fuse_client::FuseClient::with_interceptor(channel, inner.bearer.clone())
     }
 
     fn channel_for(&self, slot: usize) -> (Channel, u64) {
-        let guard = self.inner.connections[slot]
+        let inner = self.grpc_inner().expect("channel_for called in grpc mode");
+        let guard = inner.connections[slot]
             .channel
             .read()
             .unwrap_or_else(|poison| poison.into_inner());
@@ -556,28 +636,28 @@ impl FuseClient {
     }
 
     fn maybe_scale_up(&self, observed_active: usize) {
-        let _guard = self
-            .inner
+        let inner = self.grpc_inner().expect("maybe_scale_up called in grpc mode");
+        let _guard = inner
             .scale_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let current = self.inner.active_connections.load(Ordering::Acquire);
-        if current != observed_active || current >= self.inner.connections.len() {
+        let current = inner.active_connections.load(Ordering::Acquire);
+        if current != observed_active || current >= inner.connections.len() {
             return;
         }
-        let _enter = self.inner.handle.enter();
-        let channel = self.inner.endpoint.clone().connect_lazy();
-        *self.inner.connections[current]
+        let _enter = inner.handle.enter();
+        let channel = inner.endpoint.clone().connect_lazy();
+        *inner.connections[current]
             .channel
             .write()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(ChannelSlot {
             channel,
             generation: 1,
         });
-        self.inner.connections[current]
+        inner.connections[current]
             .generation
             .store(1, Ordering::Release);
-        self.inner
+        inner
             .active_connections
             .store(current + 1, Ordering::Release);
     }
@@ -589,12 +669,15 @@ impl FuseClient {
     /// existing connection), never merely because existing slots are cooling
     /// during a brief outage (P1-3).
     fn pick_and_reserve(&self) -> usize {
+        let inner = self
+            .grpc_inner()
+            .expect("pick_and_reserve called in grpc mode");
         loop {
-            let now = self.inner.base.elapsed().as_nanos() as u64;
-            let active = self.inner.active_connections.load(Ordering::Acquire);
+            let now = inner.base.elapsed().as_nanos() as u64;
+            let active = inner.active_connections.load(Ordering::Acquire);
             let mut best: Option<(usize, usize)> = None;
             let mut total_inflight = 0usize;
-            for (index, connection) in self.inner.connections[..active].iter().enumerate() {
+            for (index, connection) in inner.connections[..active].iter().enumerate() {
                 let load = connection.inflight.load(Ordering::Acquire);
                 total_inflight = total_inflight.saturating_add(load);
                 if now < connection.cooldown_until_ns.load(Ordering::Acquire) {
@@ -604,7 +687,7 @@ impl FuseClient {
                     best = Some((index, load));
                 }
             }
-            if active < self.inner.connections.len()
+            if active < inner.connections.len()
                 && total_inflight >= active.saturating_mul(ON_DEMAND_INFLIGHT_PER_CONN)
             {
                 self.maybe_scale_up(active);
@@ -612,7 +695,7 @@ impl FuseClient {
             }
             match best {
                 Some((index, load)) => {
-                    if self.inner.connections[index]
+                    if inner.connections[index]
                         .inflight
                         .compare_exchange(load, load + 1, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
@@ -624,14 +707,14 @@ impl FuseClient {
                     // All active connections are cooling: use the one that
                     // recovers first; the caller's retry loop provides the delay.
                     let mut fallback: Option<(u64, usize)> = None;
-                    for (index, connection) in self.inner.connections[..active].iter().enumerate() {
+                    for (index, connection) in inner.connections[..active].iter().enumerate() {
                         let until = connection.cooldown_until_ns.load(Ordering::Acquire);
                         if fallback.is_none_or(|(current, _)| until < current) {
                             fallback = Some((until, index));
                         }
                     }
                     let index = fallback.expect("nonempty connection pool").1;
-                    self.inner.connections[index]
+                    inner.connections[index]
                         .inflight
                         .fetch_add(1, Ordering::AcqRel);
                     return index;
@@ -641,13 +724,18 @@ impl FuseClient {
     }
 
     fn release(&self, slot: usize) {
-        self.inner.connections[slot]
-            .inflight
-            .fetch_sub(1, Ordering::AcqRel);
+        if let FuseTransport::Grpc(inner) = &self.transport {
+            inner.connections[slot]
+                .inflight
+                .fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn record_success(&self, slot: usize, observed_gen: u64) {
-        let connection = &self.inner.connections[slot];
+        let Ok(inner) = self.grpc_inner() else {
+            return;
+        };
+        let connection = &inner.connections[slot];
         if connection.generation.load(Ordering::Acquire) != observed_gen {
             return;
         }
@@ -676,7 +764,10 @@ impl FuseClient {
     /// without waiting for 3 failures; if this was the first failure of a
     /// healthy channel, cooldown stays clear so retries reconnect at once.
     fn record_transport_failure(&self, slot: usize, observed_gen: u64, force_replace: bool) {
-        let connection = &self.inner.connections[slot];
+        let Ok(inner) = self.grpc_inner() else {
+            return;
+        };
+        let connection = &inner.connections[slot];
         // Fast check before taking the write lock.
         if connection.generation.load(Ordering::Acquire) != observed_gen {
             return;
@@ -695,13 +786,8 @@ impl FuseClient {
         let next_failures = prev_failures.saturating_add(1);
         let should_replace = force_replace || next_failures >= 3;
         if force_replace && prev_failures == 0 {
-            // Healthy channel died (e.g. server restart GOAWAY or idle RST):
-            // replace once immediately with no artificial cooldown so the
-            // retry connects right away. `failures = 1` ensures a second
-            // immediate failure on the fresh channel enters exponential
-            // cooldown instead of spinning.
-            let _enter = self.inner.handle.enter();
-            let replacement = self.inner.endpoint.clone().connect_lazy();
+            let _enter = inner.handle.enter();
+            let replacement = inner.endpoint.clone().connect_lazy();
             let next_gen = current.generation.saturating_add(1);
             current.channel = replacement;
             current.generation = next_gen;
@@ -718,13 +804,11 @@ impl FuseClient {
         let shift = backoff_step.min(6);
         let delay = Duration::from_millis(100u64.saturating_mul(1u64 << shift))
             .min(Duration::from_secs(10));
-        let until = self.inner.base.elapsed().as_nanos() as u64 + delay.as_nanos() as u64;
+        let until = inner.base.elapsed().as_nanos() as u64 + delay.as_nanos() as u64;
         connection.cooldown_until_ns.store(until, Ordering::Release);
         if should_replace {
-            // A replaced lazy channel opens a new TCP connection; the old one
-            // closes when its last clone drops.
-            let _enter = self.inner.handle.enter();
-            let replacement = self.inner.endpoint.clone().connect_lazy();
+            let _enter = inner.handle.enter();
+            let replacement = inner.endpoint.clone().connect_lazy();
             let next_gen = current.generation.saturating_add(1);
             current.channel = replacement;
             current.generation = next_gen;
@@ -739,24 +823,19 @@ impl FuseClient {
     }
 
     fn block_on_rpc<F: std::future::Future>(&self, future: F) -> F::Output {
+        let inner = self
+            .grpc_inner()
+            .expect("block_on_rpc called in grpc mode");
         match tokio::runtime::Handle::try_current() {
             Ok(current)
                 if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
             {
-                tokio::task::block_in_place(|| self.inner.handle.block_on(future))
+                tokio::task::block_in_place(|| inner.handle.block_on(future))
             }
-            _ => self.inner.handle.block_on(future),
+            _ => inner.handle.block_on(future),
         }
     }
 
-    /// Native async unary RPC on the least-loaded pooled connection, with
-    /// admission/transport retry classification and cancellation-safe slot
-    /// accounting. Never calls `block_on`.
-    ///
-    /// Takes a per-attempt `build_request` closure instead of cloning a
-    /// pre-built request on every attempt, so happy-path single-attempt RPCs
-    /// (especially `MetadataBatch`) move their protobuf message directly into
-    /// `Request::new` without deep-cloning `Vec<u8>` payloads.
     async fn async_unary_with<Req, Rep, B, F, Fut>(
         &self,
         policy: RetryPolicy,
@@ -769,11 +848,9 @@ impl FuseClient {
         F: Fn(Grpc, Request<Req>) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<tonic::Response<Rep>, Status>>,
     {
-        // One call gets the configured RPC timeout, while the admission /
-        // retry window follows the policy (`pressure_timeout` for general
-        // RPCs, `self.inner.timeout` for bounded claim calls).
+        let inner = self.grpc_inner()?;
         let started = Instant::now();
-        let admission_deadline = started + policy.retry_window(self.inner.timeout);
+        let admission_deadline = started + policy.retry_window(inner.timeout);
         let mut backoff = Backoff::new(Duration::from_millis(10), Duration::from_secs(1));
         let mut attempts = 0u32;
         loop {
@@ -781,7 +858,7 @@ impl FuseClient {
             let permit_started = Instant::now();
             let permit = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(admission_deadline),
-                self.inner.permits.clone().acquire_owned(),
+                inner.permits.clone().acquire_owned(),
             )
             .await;
             if permit_started.elapsed() >= crate::PRESSURE_LOG_WAIT {
@@ -789,7 +866,7 @@ impl FuseClient {
                     format!(
                         "waited_ms={} concurrency={}",
                         permit_started.elapsed().as_millis(),
-                        self.inner.concurrency
+                        inner.concurrency
                     )
                 });
             }
@@ -801,7 +878,7 @@ impl FuseClient {
                         format!(
                             "waited_ms={} concurrency={}",
                             started.elapsed().as_millis(),
-                            self.inner.concurrency
+                            inner.concurrency
                         )
                     });
                     return Err(Error::new(libc::ETIMEDOUT, "rpc concurrency deadline"));
@@ -814,11 +891,7 @@ impl FuseClient {
                 };
                 let slot = slot_guard.slot;
                 let (channel, generation) = self.channel_for(slot);
-                // A3-14: the per-attempt RPC timeout starts once this attempt
-                // holds a permit. Charging the admission wait against the call
-                // budget made a saturated pool report never-sent RPCs as
-                // transport deadlines (and churned healthy channels).
-                let deadline = tokio::time::Instant::now() + self.inner.timeout;
+                let deadline = tokio::time::Instant::now() + inner.timeout;
                 let response = tokio::time::timeout_at(
                     deadline,
                     call(self.grpc_on(channel), Request::new(build_request())),
@@ -967,6 +1040,9 @@ impl FuseClient {
     }
 
     pub fn status(&self) -> Result<pb::StatusReply> {
+        if self.is_local_ffi() {
+            return Ok(local_status_reply());
+        }
         self.unary(
             RetryPolicy::ReadOnly,
             pb::StatusRequest {},
@@ -997,6 +1073,16 @@ impl FuseClient {
     }
 
     pub fn whoami(&self) -> Result<pb::WhoAmIReply> {
+        if self.is_local_ffi() {
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            return Ok(pb::WhoAmIReply {
+                errno: 0,
+                message: String::new(),
+                uid,
+                gid,
+                username: format!("uid:{uid}"),
+            });
+        }
         self.unary(
             RetryPolicy::ReadOnly,
             pb::WhoAmIRequest {},
@@ -1030,9 +1116,13 @@ impl FuseClient {
         stop: &std::sync::atomic::AtomicBool,
         mut on_item: impl FnMut(&pb::MountPrefetchItem),
     ) -> Result<pb::MountPrefetchStats> {
+        if self.is_local_ffi() {
+            return Ok(pb::MountPrefetchStats::default());
+        }
+        let inner = self.grpc_inner()?;
         let permit = match tokio::time::timeout(
-            self.inner.timeout,
-            self.inner.permits.clone().acquire_owned(),
+            inner.timeout,
+            inner.permits.clone().acquire_owned(),
         )
         .await
         {
@@ -1140,6 +1230,9 @@ impl FuseClient {
     }
 
     pub fn stat(&self, ino: u64, follow: bool) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.stat(ino).map(|(st, _)| st);
+        }
         let reply = self.unary(
             RetryPolicy::ReadOnly,
             pb::StatRequest { ino, follow },
@@ -1153,6 +1246,9 @@ impl FuseClient {
     }
 
     pub fn lookup(&self, parent: u64, name: &[u8]) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.lookup(parent, name).map(|(st, _)| st);
+        }
         let reply = self.unary(
             RetryPolicy::ReadOnly,
             pb::LookupRequest {
@@ -1169,6 +1265,17 @@ impl FuseClient {
     }
 
     pub fn list(&self, ino: u64, offset: u64, max_bytes: u32) -> Result<Vec<Entry>> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            let page = ffi.list_cookie(ino, offset, 1024)?;
+            return Ok(page
+                .entries
+                .into_iter()
+                .map(|e| Entry {
+                    name: e.name,
+                    stat: e.stat,
+                })
+                .collect());
+        }
         let reply = self.unary(
             RetryPolicy::ReadOnly,
             pb::ListRequest {
@@ -1219,6 +1326,10 @@ impl FuseClient {
         uid: u32,
         gid: u32,
     ) -> Result<(FileStat, u64, bool)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            let (st, _, fh, created) = ffi.create_open(parent, name, mode, flags, uid, gid)?;
+            return Ok((st, fh, created));
+        }
         let reply = self.unary(
             RetryPolicy::Admission,
             pb::CreateOpenRequest {
@@ -1251,6 +1362,9 @@ impl FuseClient {
         uid: u32,
         gid: u32,
     ) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.mkdir(parent, name, mode, uid, gid).map(|(st, _)| st);
+        }
         let reply = self.unary(
             RetryPolicy::Admission,
             pb::MkdirRequest {
@@ -1270,6 +1384,12 @@ impl FuseClient {
     }
 
     pub fn mknod(&self, parent: u64, name: &[u8], mode: u32, rdev: u64) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            return ffi
+                .mknod(parent, name, mode, rdev as u32, uid, gid)
+                .map(|(st, _)| st);
+        }
         let reply = self.unary(
             RetryPolicy::Admission,
             pb::MknodRequest {
@@ -1301,10 +1421,21 @@ impl FuseClient {
         uid: u32,
         gid: u32,
     ) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi
+                .mknod(parent, name, mode, rdev as u32, uid, gid)
+                .map(|(st, _)| st);
+        }
         self.block_on_rpc(self.async_mknod_as(parent, name, mode, rdev, uid, gid))
     }
 
     pub fn symlink(&self, parent: u64, name: &[u8], target: &[u8]) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            return ffi
+                .symlink(parent, name, target, uid, gid)
+                .map(|(st, _)| st);
+        }
         let reply = self.unary(
             RetryPolicy::Admission,
             pb::SymlinkRequest {
@@ -1334,10 +1465,18 @@ impl FuseClient {
         uid: u32,
         gid: u32,
     ) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi
+                .symlink(parent, name, target, uid, gid)
+                .map(|(st, _)| st);
+        }
         self.block_on_rpc(self.async_symlink_as(parent, name, target, uid, gid))
     }
 
     pub fn readlink(&self, ino: u64) -> Result<Vec<u8>> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.readlink(ino);
+        }
         let reply = self.unary(
             RetryPolicy::ReadOnly,
             pb::ReadlinkRequest { ino },
@@ -1347,6 +1486,9 @@ impl FuseClient {
     }
 
     pub fn open(&self, ino: u64, flags: u32, writeback: bool) -> Result<u64> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.open(ino, flags);
+        }
         let reply = self.unary(
             RetryPolicy::Admission,
             pb::OpenRequest {
@@ -1364,6 +1506,9 @@ impl FuseClient {
     }
 
     pub fn close(&self, fh: u64) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.close_batch(&[fh]);
+        }
         self.unary(
             RetryPolicy::Admission,
             pb::CloseRequest { fh },
@@ -1377,10 +1522,19 @@ impl FuseClient {
     /// or transport failure — for a mutation batch the caller must not replay
     /// it blindly.
     pub fn metadata_batch(&self, ops: Vec<crate::MetaOp>) -> Result<Vec<crate::MetaOutcome>> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return Ok(exec_local_metadata_batch(ffi, &ops)
+                .into_iter()
+                .map(|(o, _)| o)
+                .collect());
+        }
         self.block_on_rpc(self.async_metadata_batch_slice(&ops))
     }
 
     pub fn truncate(&self, ino: u64, size: u64, fh: u64) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.truncate(ino, fh, size).map(|(st, _)| st);
+        }
         let reply = self.unary(
             RetryPolicy::Admission,
             pb::TruncateRequest { ino, size, fh },
@@ -1406,6 +1560,11 @@ impl FuseClient {
         atime_ns: u64,
         mtime_ns: u64,
     ) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi
+                .setattr(ino, fh, valid, mode, uid, gid, size, atime_ns, mtime_ns)
+                .map(|(st, _)| st);
+        }
         let reply = self.unary(
             RetryPolicy::Admission,
             pb::SetAttrRequest {
@@ -1429,6 +1588,9 @@ impl FuseClient {
     }
 
     pub fn unlink(&self, parent: u64, name: &[u8], directory: bool) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.unlink(parent, name, directory);
+        }
         self.unary(
             RetryPolicy::Admission,
             pb::UnlinkRequest {
@@ -1449,6 +1611,9 @@ impl FuseClient {
         new_name: &[u8],
         flags: u32,
     ) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.rename(old_parent, old_name, new_parent, new_name, flags);
+        }
         self.unary(
             RetryPolicy::Admission,
             pb::RenameRequest {
@@ -1464,6 +1629,9 @@ impl FuseClient {
     }
 
     pub fn link(&self, ino: u64, new_parent: u64, new_name: &[u8]) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.link(ino, new_parent, new_name).map(|(st, _)| st);
+        }
         let reply = self.unary(
             RetryPolicy::Admission,
             pb::LinkRequest {
@@ -1481,6 +1649,9 @@ impl FuseClient {
     }
 
     pub fn flush(&self, ino: u64, fh: u64) -> Result<()> {
+        if self.is_local_ffi() {
+            return Ok(());
+        }
         self.unary(
             RetryPolicy::Admission,
             pb::FlushRequest { ino, fh },
@@ -1490,6 +1661,9 @@ impl FuseClient {
     }
 
     pub fn fsync(&self, ino: u64, fh: u64, data_only: bool) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.fsync(ino, fh, data_only);
+        }
         self.unary(
             RetryPolicy::Admission,
             pb::FsyncRequest { ino, fh, data_only },
@@ -1499,6 +1673,9 @@ impl FuseClient {
     }
 
     pub fn fallocate(&self, ino: u64, fh: u64, offset: u64, length: u64, mode: i32) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.fallocate(ino, fh, offset, length, mode as u32);
+        }
         self.unary(
             RetryPolicy::Admission,
             pb::FallocateRequest {
@@ -1514,6 +1691,9 @@ impl FuseClient {
     }
 
     pub fn lseek(&self, ino: u64, fh: u64, offset: u64, whence: i32) -> Result<u64> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.lseek(ino, fh, offset, whence as u32);
+        }
         let reply = self.unary(
             RetryPolicy::ReadOnly,
             pb::LseekRequest {
@@ -1528,6 +1708,9 @@ impl FuseClient {
     }
 
     pub fn access(&self, ino: u64, mask: i32) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.access(ino, mask as u32);
+        }
         self.unary(
             RetryPolicy::ReadOnly,
             pb::AccessRequest {
@@ -1540,6 +1723,9 @@ impl FuseClient {
     }
 
     pub fn statfs(&self) -> Result<pb::StatFsReply> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return local_statfs_reply(ffi, 1);
+        }
         self.unary(
             RetryPolicy::ReadOnly,
             pb::StatFsRequest {},
@@ -1548,6 +1734,9 @@ impl FuseClient {
     }
 
     pub fn get_xattr(&self, ino: u64, name: &[u8]) -> Result<Vec<u8>> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.getxattr(ino, name);
+        }
         let reply = self.unary(
             RetryPolicy::ReadOnly,
             pb::XattrRequest {
@@ -1560,6 +1749,9 @@ impl FuseClient {
     }
 
     pub fn set_xattr(&self, ino: u64, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.setxattr(ino, name, value, flags);
+        }
         self.unary(
             RetryPolicy::Admission,
             pb::XattrSetRequest {
@@ -1574,6 +1766,9 @@ impl FuseClient {
     }
 
     pub fn list_xattr(&self, ino: u64) -> Result<Vec<Vec<u8>>> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.listxattr(ino);
+        }
         let reply = self.unary(
             RetryPolicy::ReadOnly,
             pb::XattrRequest {
@@ -1586,6 +1781,9 @@ impl FuseClient {
     }
 
     pub fn remove_xattr(&self, ino: u64, name: &[u8]) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.removexattr(ino, name);
+        }
         self.unary(
             RetryPolicy::Admission,
             pb::XattrRequest {
@@ -1683,6 +1881,14 @@ impl FuseClient {
                 "claim requires a positive inode and mount identity",
             ));
         }
+        if self.is_local_ffi() {
+            return Ok(ClaimGrant {
+                epoch: 1,
+                lease_seconds: 3600,
+                granted: true,
+                granted_flags: 1,
+            });
+        }
         let reply = self.unary(
             RetryPolicy::Claim,
             pb::ClaimRequest {
@@ -1717,6 +1923,9 @@ impl FuseClient {
                 "claim requires a positive inode and mount identity",
             ));
         }
+        if self.is_local_ffi() {
+            return Ok(());
+        }
         self.unary(
             RetryPolicy::Claim,
             pb::ClaimReleaseRequest { ino, mount },
@@ -1726,6 +1935,10 @@ impl FuseClient {
     }
 
     pub fn tmpfile(&self, parent: u64, mode: u32, umask: u32) -> Result<(FileStat, u64)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            let (st, _, fh) = ffi.tmpfile(parent, mode, umask)?;
+            return Ok((st, fh));
+        }
         self.block_on_rpc(self.async_tmpfile(parent, mode, umask))
     }
 
@@ -1736,10 +1949,18 @@ impl FuseClient {
         dst_ino: u64,
         dst_fh: u64,
     ) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi
+                .clone_file(src_ino, src_fh, dst_ino, dst_fh)
+                .map(|(st, _)| st);
+        }
         self.block_on_rpc(self.async_clone_file(src_ino, src_fh, dst_ino, dst_fh))
     }
 
     pub fn list_cookie(&self, ino: u64, cookie: u64, limit: u32) -> Result<ListCookiePage> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.list_cookie(ino, cookie, limit);
+        }
         self.block_on_rpc(self.async_list_cookie(ino, cookie, limit))
     }
 
@@ -1750,6 +1971,9 @@ impl FuseClient {
     }
 
     pub async fn async_stat_with_gen(&self, ino: u64, follow: bool) -> Result<(FileStat, u64)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.stat(ino);
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::ReadOnly,
@@ -1775,6 +1999,9 @@ impl FuseClient {
         parent: u64,
         name: &[u8],
     ) -> Result<(FileStat, u64)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.lookup(parent, name);
+        }
         let reply = self
             .async_unary_with(
                 RetryPolicy::ReadOnly,
@@ -1793,6 +2020,17 @@ impl FuseClient {
     }
 
     pub async fn async_list(&self, ino: u64, offset: u64, max_bytes: u32) -> Result<Vec<Entry>> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            let page = ffi.list_cookie(ino, offset, 1024)?;
+            return Ok(page
+                .entries
+                .into_iter()
+                .map(|e| Entry {
+                    name: e.name,
+                    stat: e.stat,
+                })
+                .collect());
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::ReadOnly,
@@ -1817,6 +2055,9 @@ impl FuseClient {
         cookie: u64,
         limit: u32,
     ) -> Result<ListCookiePage> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.list_cookie(ino, cookie, limit);
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::ReadOnly,
@@ -1861,6 +2102,9 @@ impl FuseClient {
         uid: u32,
         gid: u32,
     ) -> Result<(FileStat, u64, u64, bool)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.create_open(parent, name, mode, flags, uid, gid);
+        }
         let mount = self.claim_mount();
         let reply = self
             .async_unary_with(
@@ -1894,6 +2138,10 @@ impl FuseClient {
         mode: u32,
         umask: u32,
     ) -> Result<(FileStat, u64)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            let (st, _, fh) = ffi.tmpfile(parent, mode, umask)?;
+            return Ok((st, fh));
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::Admission,
@@ -1940,6 +2188,9 @@ impl FuseClient {
         uid: u32,
         gid: u32,
     ) -> Result<(FileStat, u64, u64)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.tmpfile_as(parent, mode, umask, uid, gid);
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::Admission,
@@ -1967,6 +2218,9 @@ impl FuseClient {
     }
 
     pub async fn async_open(&self, ino: u64, flags: u32, writeback: bool) -> Result<u64> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.open(ino, flags);
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::Admission,
@@ -1986,6 +2240,9 @@ impl FuseClient {
     }
 
     pub async fn async_close(&self, fh: u64) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.close_batch(&[fh]);
+        }
         self.async_unary(
             RetryPolicy::Admission,
             pb::CloseRequest { fh },
@@ -2007,6 +2264,9 @@ impl FuseClient {
         size: u64,
         fh: u64,
     ) -> Result<(FileStat, u64)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.truncate(ino, fh, size);
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::Admission,
@@ -2052,6 +2312,9 @@ impl FuseClient {
         atime_ns: u64,
         mtime_ns: u64,
     ) -> Result<(FileStat, u64)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.setattr(ino, fh, valid, mode, uid, gid, size, atime_ns, mtime_ns);
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::Admission,
@@ -2097,6 +2360,9 @@ impl FuseClient {
         uid: u32,
         gid: u32,
     ) -> Result<(FileStat, u64)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.mkdir(parent, name, mode, uid, gid);
+        }
         let reply = self
             .async_unary_with(
                 RetryPolicy::Admission,
@@ -2118,6 +2384,9 @@ impl FuseClient {
     }
 
     pub async fn async_unlink(&self, parent: u64, name: &[u8], directory: bool) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.unlink(parent, name, directory);
+        }
         self.async_unary_with(
             RetryPolicy::Admission,
             || pb::UnlinkRequest {
@@ -2143,6 +2412,9 @@ impl FuseClient {
         new_name: &[u8],
         flags: u32,
     ) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.rename(old_parent, old_name, new_parent, new_name, flags);
+        }
         self.async_unary_with(
             RetryPolicy::Admission,
             || pb::RenameRequest {
@@ -2175,6 +2447,9 @@ impl FuseClient {
         new_parent: u64,
         new_name: &[u8],
     ) -> Result<(FileStat, u64)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.link(ino, new_parent, new_name);
+        }
         let reply = self
             .async_unary_with(
                 RetryPolicy::Admission,
@@ -2199,6 +2474,12 @@ impl FuseClient {
         name: &[u8],
         target: &[u8],
     ) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            return ffi
+                .symlink(parent, name, target, uid, gid)
+                .map(|(st, _)| st);
+        }
         let reply = self
             .async_unary_with(
                 RetryPolicy::Admission,
@@ -2246,6 +2527,9 @@ impl FuseClient {
     ) -> Result<(FileStat, u64)> {
         let name = name.as_ref();
         let target = target.as_ref();
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.symlink(parent, name, target, uid, gid);
+        }
         let reply = self
             .async_unary_with(
                 RetryPolicy::Admission,
@@ -2271,6 +2555,9 @@ impl FuseClient {
     }
 
     pub async fn async_readlink(&self, ino: u64) -> Result<Vec<u8>> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.readlink(ino);
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::ReadOnly,
@@ -2288,6 +2575,12 @@ impl FuseClient {
         mode: u32,
         rdev: u64,
     ) -> Result<FileStat> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            return ffi
+                .mknod(parent, name, mode, rdev as u32, uid, gid)
+                .map(|(st, _)| st);
+        }
         let reply = self
             .async_unary_with(
                 RetryPolicy::Admission,
@@ -2337,6 +2630,9 @@ impl FuseClient {
         gid: u32,
     ) -> Result<(FileStat, u64)> {
         let name = name.as_ref();
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.mknod(parent, name, mode, rdev as u32, uid, gid);
+        }
         let reply = self
             .async_unary_with(
                 RetryPolicy::Admission,
@@ -2363,6 +2659,9 @@ impl FuseClient {
     }
 
     pub async fn async_fsync(&self, ino: u64, fh: u64, data_only: bool) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.fsync(ino, fh, data_only);
+        }
         self.async_unary(
             RetryPolicy::Admission,
             pb::FsyncRequest { ino, fh, data_only },
@@ -2373,6 +2672,9 @@ impl FuseClient {
     }
 
     pub async fn async_flush(&self, ino: u64, fh: u64) -> Result<()> {
+        if self.is_local_ffi() {
+            return Ok(());
+        }
         self.async_unary(
             RetryPolicy::Admission,
             pb::FlushRequest { ino, fh },
@@ -2383,6 +2685,13 @@ impl FuseClient {
     }
 
     pub async fn async_statfs(&self) -> Result<pb::StatFsReply> {
+        self.async_statfs_for_ino(1).await
+    }
+
+    pub async fn async_statfs_for_ino(&self, ino: u64) -> Result<pb::StatFsReply> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return local_statfs_reply(ffi, ino);
+        }
         self.async_unary(
             RetryPolicy::ReadOnly,
             pb::StatFsRequest {},
@@ -2399,6 +2708,9 @@ impl FuseClient {
         length: u64,
         mode: i32,
     ) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.fallocate(ino, fh, offset, length, mode as u32);
+        }
         self.async_unary(
             RetryPolicy::Admission,
             pb::FallocateRequest {
@@ -2421,6 +2733,9 @@ impl FuseClient {
         offset: u64,
         whence: i32,
     ) -> Result<u64> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.lseek(ino, fh, offset, whence as u32);
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::ReadOnly,
@@ -2455,6 +2770,9 @@ impl FuseClient {
         dst_ino: u64,
         dst_fh: u64,
     ) -> Result<(FileStat, u64)> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.clone_file(src_ino, src_fh, dst_ino, dst_fh);
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::Never,
@@ -2475,6 +2793,9 @@ impl FuseClient {
     }
 
     pub async fn async_access(&self, ino: u64, mask: i32) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.access(ino, mask as u32);
+        }
         self.async_unary(
             RetryPolicy::ReadOnly,
             pb::AccessRequest {
@@ -2488,6 +2809,9 @@ impl FuseClient {
     }
 
     pub async fn async_getxattr(&self, ino: u64, name: &[u8]) -> Result<Vec<u8>> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.getxattr(ino, name);
+        }
         let reply = self
             .async_unary_with(
                 RetryPolicy::ReadOnly,
@@ -2508,6 +2832,9 @@ impl FuseClient {
         value: &[u8],
         flags: u32,
     ) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.setxattr(ino, name, value, flags);
+        }
         self.async_unary_with(
             RetryPolicy::Admission,
             || pb::XattrSetRequest {
@@ -2523,6 +2850,9 @@ impl FuseClient {
     }
 
     pub async fn async_listxattr(&self, ino: u64) -> Result<Vec<Vec<u8>>> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.listxattr(ino);
+        }
         let reply = self
             .async_unary(
                 RetryPolicy::ReadOnly,
@@ -2537,6 +2867,9 @@ impl FuseClient {
     }
 
     pub async fn async_removexattr(&self, ino: u64, name: &[u8]) -> Result<()> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.removexattr(ino, name);
+        }
         self.async_unary_with(
             RetryPolicy::Admission,
             || pb::XattrRequest {
@@ -2550,6 +2883,9 @@ impl FuseClient {
     }
 
     pub async fn async_status(&self) -> Result<pb::StatusReply> {
+        if self.is_local_ffi() {
+            return Ok(local_status_reply());
+        }
         self.async_unary(
             RetryPolicy::ReadOnly,
             pb::StatusRequest {},
@@ -2575,6 +2911,9 @@ impl FuseClient {
         &self,
         ops: &[crate::MetaOp],
     ) -> Result<Vec<(crate::MetaOutcome, u64)>> {
+        if let FuseTransport::LocalFfi(ffi) = &self.transport {
+            return Ok(exec_local_metadata_batch(ffi, ops));
+        }
         let expected = ops.len();
         let mount = self.claim_mount();
         let reply = self
@@ -2602,6 +2941,14 @@ impl FuseClient {
                 libc::EINVAL,
                 "claim requires a positive inode and mount identity",
             ));
+        }
+        if self.is_local_ffi() {
+            return Ok(ClaimGrant {
+                epoch: 1,
+                lease_seconds: 3600,
+                granted: true,
+                granted_flags: 1,
+            });
         }
         let reply = self
             .async_unary(
@@ -2656,6 +3003,9 @@ impl FuseClient {
                 "claim requires a positive inode and mount identity",
             ));
         }
+        if self.is_local_ffi() {
+            return Ok(());
+        }
         self.async_unary(
             RetryPolicy::Claim,
             pb::ClaimReleaseRequest { ino, mount },
@@ -2664,6 +3014,238 @@ impl FuseClient {
         .await?;
         Ok(())
     }
+}
+
+fn local_status_reply() -> pb::StatusReply {
+    pb::StatusReply {
+        errno: 0,
+        message: String::new(),
+        raw_http_io: false,
+        raw_read_batch: false,
+        raw_write_batch: false,
+        generation: 1,
+        extras_json: br#"{"local_server":true,"direct_bos":true,"metadata_only":true}"#.to_vec(),
+    }
+}
+
+fn local_statfs_reply(
+    ffi: &crate::local_ffi::LocalServerFfi,
+    ino: u64,
+) -> Result<pb::StatFsReply> {
+    let st = ffi.statfs(ino)?;
+    Ok(pb::StatFsReply {
+        errno: 0,
+        message: String::new(),
+        blocks: st.blocks,
+        bfree: st.bfree,
+        bavail: st.bavail,
+        files: st.files,
+        ffree: st.ffree,
+        bsize: st.bsize,
+        namelen: st.namelen,
+    })
+}
+
+fn err_outcome(e: Error) -> (crate::MetaOutcome, u64) {
+    (
+        crate::MetaOutcome {
+            errno: e.code,
+            message: e.message,
+            stat: None,
+            fh: 0,
+            created: false,
+        },
+        0,
+    )
+}
+
+fn exec_local_metadata_batch(
+    ffi: &crate::local_ffi::LocalServerFfi,
+    ops: &[crate::MetaOp],
+) -> Vec<(crate::MetaOutcome, u64)> {
+    let (def_uid, def_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let mut out = Vec::with_capacity(ops.len());
+    let mut i = 0;
+    while i < ops.len() {
+        // Coalesce consecutive Close ops into a single `dtfs_local_close_batch` call.
+        if matches!(ops[i], crate::MetaOp::Close { .. }) {
+            let start = i;
+            let mut fhs = Vec::new();
+            while i < ops.len() {
+                if let crate::MetaOp::Close { fh } = ops[i] {
+                    fhs.push(fh);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let res = ffi.close_batch(&fhs);
+            for _ in start..i {
+                match &res {
+                    Ok(()) => out.push((crate::MetaOutcome::default(), 0)),
+                    Err(e) => out.push(err_outcome(e.clone())),
+                }
+            }
+            continue;
+        }
+        let item = match &ops[i] {
+            crate::MetaOp::CreateOpen {
+                parent,
+                name,
+                mode,
+                flags,
+                uid,
+                gid,
+            } => match ffi.create_open(*parent, name, *mode, *flags, *uid, *gid) {
+                Ok((stat, gen, fh, created)) => (
+                    crate::MetaOutcome {
+                        errno: 0,
+                        message: String::new(),
+                        stat: Some(stat),
+                        fh,
+                        created,
+                    },
+                    gen,
+                ),
+                Err(e) => err_outcome(e),
+            },
+            crate::MetaOp::Mkdir {
+                parent,
+                name,
+                mode,
+                uid,
+                gid,
+            } => match ffi.mkdir(*parent, name, *mode, *uid, *gid) {
+                Ok((stat, gen)) => (
+                    crate::MetaOutcome {
+                        errno: 0,
+                        message: String::new(),
+                        stat: Some(stat),
+                        fh: 0,
+                        created: false,
+                    },
+                    gen,
+                ),
+                Err(e) => err_outcome(e),
+            },
+            crate::MetaOp::Mknod {
+                parent,
+                name,
+                mode,
+                rdev,
+                uid,
+                gid,
+            } => match ffi.mknod(
+                *parent,
+                name,
+                *mode,
+                *rdev as u32,
+                uid.unwrap_or(def_uid),
+                gid.unwrap_or(def_gid),
+            ) {
+                Ok((stat, gen)) => (
+                    crate::MetaOutcome {
+                        errno: 0,
+                        message: String::new(),
+                        stat: Some(stat),
+                        fh: 0,
+                        created: false,
+                    },
+                    gen,
+                ),
+                Err(e) => err_outcome(e),
+            },
+            crate::MetaOp::Symlink {
+                parent,
+                name,
+                target,
+                uid,
+                gid,
+            } => match ffi.symlink(
+                *parent,
+                name,
+                target,
+                uid.unwrap_or(def_uid),
+                gid.unwrap_or(def_gid),
+            ) {
+                Ok((stat, gen)) => (
+                    crate::MetaOutcome {
+                        errno: 0,
+                        message: String::new(),
+                        stat: Some(stat),
+                        fh: 0,
+                        created: false,
+                    },
+                    gen,
+                ),
+                Err(e) => err_outcome(e),
+            },
+            crate::MetaOp::Unlink {
+                parent,
+                name,
+                directory,
+            } => match ffi.unlink(*parent, name, *directory) {
+                Ok(()) => (crate::MetaOutcome::default(), 0),
+                Err(e) => err_outcome(e),
+            },
+            crate::MetaOp::Rename {
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+                flags,
+            } => match ffi.rename(*old_parent, old_name, *new_parent, new_name, *flags) {
+                Ok(()) => (crate::MetaOutcome::default(), 0),
+                Err(e) => err_outcome(e),
+            },
+            crate::MetaOp::Link {
+                ino,
+                new_parent,
+                new_name,
+            } => match ffi.link(*ino, *new_parent, new_name) {
+                Ok((stat, gen)) => (
+                    crate::MetaOutcome {
+                        errno: 0,
+                        message: String::new(),
+                        stat: Some(stat),
+                        fh: 0,
+                        created: false,
+                    },
+                    gen,
+                ),
+                Err(e) => err_outcome(e),
+            },
+            crate::MetaOp::SetAttr {
+                ino,
+                fh,
+                valid,
+                mode,
+                uid,
+                gid,
+                size,
+                atime_ns,
+                mtime_ns,
+            } => match ffi.setattr(
+                *ino, *fh, *valid, *mode, *uid, *gid, *size, *atime_ns, *mtime_ns,
+            ) {
+                Ok((stat, gen)) => (
+                    crate::MetaOutcome {
+                        errno: 0,
+                        message: String::new(),
+                        stat: Some(stat),
+                        fh: 0,
+                        created: false,
+                    },
+                    gen,
+                ),
+                Err(e) => err_outcome(e),
+            },
+            crate::MetaOp::Close { .. } => unreachable!("handled above"),
+        };
+        out.push(item);
+        i += 1;
+    }
+    out
 }
 
 async fn async_sleep_backoff(
@@ -3307,7 +3889,7 @@ mod hardening_tests {
         let (_, gen1) = client.channel_for(0);
         assert_eq!(gen1, 2, "16 concurrent failures on gen 1 must replace exactly once");
         assert_eq!(
-            client.inner.connections[0]
+            client.test_grpc_inner().connections[0]
                 .cooldown_until_ns
                 .load(Ordering::Acquire),
             0,
@@ -3319,7 +3901,7 @@ mod hardening_tests {
         client.record_transport_failure(0, gen0, true);
         assert_eq!(client.channel_for(0).1, 2);
         assert_eq!(
-            client.inner.connections[0]
+            client.test_grpc_inner().connections[0]
                 .cooldown_until_ns
                 .load(Ordering::Acquire),
             0
@@ -3331,7 +3913,7 @@ mod hardening_tests {
         let (_, gen2) = client.channel_for(0);
         assert_eq!(gen2, 3);
         assert!(
-            client.inner.connections[0]
+            client.test_grpc_inner().connections[0]
                 .cooldown_until_ns
                 .load(Ordering::Acquire)
                 > 0,
@@ -3341,7 +3923,7 @@ mod hardening_tests {
         // Stale record_success(gen 1) must not clear gen 3's cooldown.
         client.record_success(0, gen0);
         assert!(
-            client.inner.connections[0]
+            client.test_grpc_inner().connections[0]
                 .cooldown_until_ns
                 .load(Ordering::Acquire)
                 > 0
@@ -3350,11 +3932,11 @@ mod hardening_tests {
         // Current-generation success resets failures and cooldown cleanly.
         client.record_success(0, gen2);
         assert_eq!(
-            client.inner.connections[0].failures.load(Ordering::Acquire),
+            client.test_grpc_inner().connections[0].failures.load(Ordering::Acquire),
             0
         );
         assert_eq!(
-            client.inner.connections[0]
+            client.test_grpc_inner().connections[0]
                 .cooldown_until_ns
                 .load(Ordering::Acquire),
             0
@@ -3385,7 +3967,7 @@ mod hardening_tests {
         let (_, gen) = client.channel_for(0);
         client.record_transport_failure(0, gen, false);
         assert!(
-            client.inner.connections[0]
+            client.test_grpc_inner().connections[0]
                 .cooldown_until_ns
                 .load(Ordering::Acquire)
                 > 0
@@ -3922,11 +4504,11 @@ mod hardening_tests {
             "per-RPC timeouts must not replace healthy shared channel"
         );
         assert_eq!(
-            client.inner.connections[0].failures.load(Ordering::Acquire),
+            client.test_grpc_inner().connections[0].failures.load(Ordering::Acquire),
             0
         );
         assert_eq!(
-            client.inner.connections[0]
+            client.test_grpc_inner().connections[0]
                 .cooldown_until_ns
                 .load(Ordering::Acquire),
             0
@@ -3951,8 +4533,8 @@ mod hardening_tests {
             .unwrap_err();
         assert_eq!(err.code, libc::ETIMEDOUT);
         assert_eq!(client.channel_for(0).1, gen_initial);
-        assert_eq!(client.inner.connections[0].failures.load(Ordering::Acquire), 0);
-        assert_eq!(client.inner.connections[0].inflight.load(Ordering::Acquire), 0);
+        assert_eq!(client.test_grpc_inner().connections[0].failures.load(Ordering::Acquire), 0);
+        assert_eq!(client.test_grpc_inner().connections[0].inflight.load(Ordering::Acquire), 0);
 
         // P2-2: panic inside on_item must still release slot inflight via SlotGuard.
         mock.prefetch_hang.store(false, Ordering::Release);
@@ -3976,7 +4558,7 @@ mod hardening_tests {
         .await;
         assert!(panicked.is_err());
         assert_eq!(
-            client.inner.connections[0].inflight.load(Ordering::Acquire),
+            client.test_grpc_inner().connections[0].inflight.load(Ordering::Acquire),
             0,
             "mount_prefetch leaked slot inflight on panic"
         );
@@ -4171,10 +4753,15 @@ mod hardening_tests {
         )
         .unwrap();
 
-        let mut bearer = client.inner.bearer.clone();
+        let mut bearer = client.test_grpc_inner().bearer.clone();
 
         // Unclaimed (0): authorization is attached, x-dtfs-mount is absent, cache is None.
-        assert!(client.inner.claim_mount_header.read().unwrap().is_none());
+        assert!(client
+            .test_grpc_inner()
+            .claim_mount_header
+            .read()
+            .unwrap()
+            .is_none());
         let req = bearer.call(Request::new(())).unwrap();
         assert_eq!(
             req.metadata().get("authorization").and_then(|v| v.to_str().ok()),
@@ -4187,7 +4774,7 @@ mod hardening_tests {
         assert_eq!(client.claim_mount(), 4242);
         assert_eq!(
             client
-                .inner
+                .test_grpc_inner()
                 .claim_mount_header
                 .read()
                 .unwrap()
@@ -4215,7 +4802,12 @@ mod hardening_tests {
         // Clearing back to 0 drops the cached header and omits x-dtfs-mount.
         client.set_claim_mount(0);
         assert_eq!(client.claim_mount(), 0);
-        assert!(client.inner.claim_mount_header.read().unwrap().is_none());
+        assert!(client
+            .test_grpc_inner()
+            .claim_mount_header
+            .read()
+            .unwrap()
+            .is_none());
         let req = bearer.call(Request::new(())).unwrap();
         assert!(req.metadata().get("x-dtfs-mount").is_none());
     }
@@ -4273,7 +4865,7 @@ mod hardening_tests {
         for slot in [s1, s2, s3, s4, s5, s6, s7] {
             client.release(slot);
         }
-        for conn in &client.inner.connections {
+        for conn in &client.test_grpc_inner().connections {
             assert_eq!(conn.inflight.load(Ordering::Acquire), 0);
         }
     }

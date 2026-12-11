@@ -284,6 +284,14 @@ const FLAG_NO_XATTRS: u8 = 1 << 3;
 const FLAG_HAS_POSIX_ACL: u8 = 1 << 4;
 const FLAG_CLIENT_CTIME: u8 = 1 << 5;
 const FLAG_LOCALLY_CREATED: u8 = 1 << 6;
+/// Bit 7 (free bit in `InodeMeta::flags`, preserving exact 120B struct size):
+/// tracks lazy-relatime local read touch pending coherence heartbeat piggyback.
+pub const FLAG_TOUCHED_LOCAL: u8 = 1 << 7;
+/// Lazy-relatime threshold: record an inode touch when `now - atime >= 3600s`.
+pub const LAZY_RELATIME_INTERVAL_NS: u64 = 3_600_000_000_000;
+/// Maximum deduplicated `touched_inos` piggybacked per coherence heartbeat.
+pub const MAX_TOUCHED_INOS_PER_HEARTBEAT: usize = 512;
+const MAX_QUEUED_TOUCHED_INOS: usize = 65_536;
 
 /// Compact hot per-inode cached metadata (120 bytes inline, zero heap allocations for
 /// symlinks, directories, and clean read-only files).
@@ -306,9 +314,11 @@ pub struct InodeMeta {
     /// existing alignment padding).
     pub last_active_delta_ds: u16,
     /// Bitpacked flags (`unlinked_open`, `local_dir_mutated`, `no_security_xattrs`,
-    /// `no_xattrs`, `has_posix_acl`, `client_ctime`, `locally_created`).
+    /// `no_xattrs`, `has_posix_acl`, `client_ctime`, `locally_created`, `touched_local`).
     pub flags: u8,
 }
+
+const _: () = assert!(std::mem::size_of::<InodeMeta>() == 120);
 
 impl InodeMeta {
     pub fn new(stat: FileStat, generation: u64, ttl: Duration) -> Self {
@@ -460,6 +470,20 @@ impl InodeMeta {
             self.flags |= FLAG_LOCALLY_CREATED;
         } else {
             self.flags &= !FLAG_LOCALLY_CREATED;
+        }
+    }
+
+    #[inline]
+    pub fn touched_local(&self) -> bool {
+        (self.flags & FLAG_TOUCHED_LOCAL) != 0
+    }
+
+    #[inline]
+    pub fn set_touched_local(&mut self, v: bool) {
+        if v {
+            self.flags |= FLAG_TOUCHED_LOCAL;
+        } else {
+            self.flags &= !FLAG_TOUCHED_LOCAL;
         }
     }
 
@@ -838,6 +862,9 @@ pub struct MetaCache {
     inflight_local_mutations: [Mutex<HashMap<u64, u32>>; META_CACHE_SHARDS],
     /// Global count of active inflight local inode mutations for zero-lock fast-path skips.
     inflight_local_mutations_count: AtomicUsize,
+    /// Bounded deduplicated FIFO of lazy-relatime touched inodes awaiting coherence heartbeat
+    /// piggyback (deduplicated O(1) via `FLAG_TOUCHED_LOCAL` bit 7 on `InodeMeta`).
+    touched_inos_queue: Mutex<VecDeque<u64>>,
 }
 
 impl MetaCache {
@@ -874,6 +901,152 @@ impl MetaCache {
             recent_local_mutations: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             inflight_local_mutations: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             inflight_local_mutations_count: AtomicUsize::new(0),
+            touched_inos_queue: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Record a lazy-relatime touch on `ino` when `now_ns - atime_ns >= 3600s` (bit 7
+    /// `FLAG_TOUCHED_LOCAL` acts as an O(1) dedup guard so each inode enters the heartbeat
+    /// piggyback queue at most once until drained).
+    pub fn mark_inode_touched_if_relatime(&self, ino: u64, now_ns: u64) -> bool {
+        if ino == 0 {
+            return false;
+        }
+        let shard_idx = Self::shard_idx(ino);
+        // Fast read-only check: skip write lock if already touched or atime is recent (< 3600s).
+        {
+            let shard = self.inode_shards[shard_idx]
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(meta) = shard.inodes.get(&ino) else {
+                return false;
+            };
+            if meta.touched_local()
+                || now_ns.saturating_sub(meta.stat.atime_ns) < LAZY_RELATIME_INTERVAL_NS
+            {
+                return false;
+            }
+        }
+        let marked = {
+            let mut shard = self.inode_shards[shard_idx]
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(meta) = shard.inodes.get_mut(&ino) else {
+                return false;
+            };
+            if meta.touched_local()
+                || now_ns.saturating_sub(meta.stat.atime_ns) < LAZY_RELATIME_INTERVAL_NS
+            {
+                false
+            } else {
+                meta.set_touched_local(true);
+                meta.stat.atime_ns = now_ns;
+                true
+            }
+        };
+        if marked {
+            let mut q = self
+                .touched_inos_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if q.len() < MAX_QUEUED_TOUCHED_INOS {
+                q.push_back(ino);
+            }
+        }
+        marked
+    }
+
+    /// Drain up to `max.min(MAX_TOUCHED_INOS_PER_HEARTBEAT)` deduplicated lazy-relatime touched
+    /// inodes for coherence heartbeat piggyback, clearing `FLAG_TOUCHED_LOCAL` on each drained inode.
+    pub fn drain_touched_inos(&self, max: usize) -> Vec<u64> {
+        let cap = max.min(MAX_TOUCHED_INOS_PER_HEARTBEAT);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let drained: Vec<u64> = {
+            let mut q = self
+                .touched_inos_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let take = q.len().min(cap);
+            if take == 0 {
+                return Vec::new();
+            }
+            q.drain(..take).collect()
+        };
+        for &ino in &drained {
+            let shard_idx = Self::shard_idx(ino);
+            let mut shard = self.inode_shards[shard_idx]
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(meta) = shard.inodes.get_mut(&ino) {
+                meta.set_touched_local(false);
+            }
+        }
+        drained
+    }
+
+    /// Bounded inline eviction of unpinned, closed cached `InodeMeta` entries across shards
+    /// when `pinned_inodes` hits `hard_max_pinned_inodes` (used before inserting a new entry).
+    pub fn reclaim_inline_unpinned_for_hard_cap(&self, max_evict: usize) -> usize {
+        if max_evict == 0 {
+            return 0;
+        }
+        let start =
+            self.reclaim_scan_cursor.fetch_add(1, Ordering::Relaxed) & (META_CACHE_SHARDS - 1);
+        let mut evicted = 0usize;
+        for offset in 0..META_CACHE_SHARDS {
+            if evicted >= max_evict {
+                break;
+            }
+            let shard_idx = (start + offset) & (META_CACHE_SHARDS - 1);
+            let mut shard = self.inode_shards[shard_idx]
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if shard.unpinned_count == 0 {
+                continue;
+            }
+            let want = max_evict - evicted;
+            let victims: Vec<u64> = shard
+                .inodes
+                .iter()
+                .filter(|(_, m)| m.lookup_count == 0 && !m.has_any_open_handles())
+                .take(want)
+                .map(|(&ino, _)| ino)
+                .collect();
+            for ino in victims {
+                if shard.remove_inode(ino, &self.pinned_inodes).is_some() {
+                    evicted += 1;
+                }
+            }
+        }
+        evicted
+    }
+
+    /// RSS Hard pressure (>= 92%): drop all clean directory caches, negative dentries,
+    /// symlink caches, and unpinned (`lookup_count == 0`, closed) inode entries immediately.
+    pub fn drop_all_clean_caches(&self) {
+        self.clear_all_dirs();
+        self.clear_all_negatives();
+        for shard_lock in &self.inode_shards {
+            let mut shard = shard_lock.write().unwrap_or_else(|p| p.into_inner());
+            shard.symlinks.clear();
+            shard.symlinks.shrink_to(0);
+            if shard.unpinned_count > 0 {
+                let victims: Vec<u64> = shard
+                    .inodes
+                    .iter()
+                    .filter(|(_, m)| m.lookup_count == 0 && !m.has_any_open_handles())
+                    .map(|(&ino, _)| ino)
+                    .collect();
+                for ino in victims {
+                    let _ = shard.remove_inode(ino, &self.pinned_inodes);
+                }
+            }
+            if shard.inodes.capacity() > 256 && shard.inodes.len() * 4 < shard.inodes.capacity() {
+                let target = shard.inodes.len().max(64);
+                shard.inodes.shrink_to(target);
+            }
         }
     }
 
@@ -2213,6 +2386,7 @@ impl MetaCache {
         let res = if let Some(meta) = shard.inodes.get_mut(&ino) {
             let was_pinned = meta.is_pinned();
             if meta.open_readers() + meta.open_writers() > 0 {
+                meta.stat.nlink = 0;
                 meta.set_unlinked_open(true);
                 Some((was_pinned, meta.is_pinned(), true))
             } else {
@@ -6478,5 +6652,51 @@ mod tests {
             reclaimed_small, expected_small,
             "multi-tick bounded rotation (4,096/tick) must reach and reclaim cold entries in all shards"
         );
+    }
+
+    #[test]
+    fn lazy_relatime_flag_touched_local_120b_invariant_and_heartbeat_drain() {
+        assert_eq!(
+            std::mem::size_of::<InodeMeta>(),
+            120,
+            "InodeMeta must remain exactly 120 bytes with FLAG_TOUCHED_LOCAL in bit 7"
+        );
+        let cache = MetaCache::new(MetaCacheConfig::default());
+        let base_ns = 1_700_000_000_000_000_000u64;
+        for ino in 100u64..700 {
+            let mut st = sample_stat(ino, 4096);
+            st.atime_ns = base_ns;
+            cache.upsert_inode(st, 0, Duration::from_secs(60));
+        }
+
+        // Before 3600s elapsed -> must NOT mark touched.
+        assert!(!cache.mark_inode_touched_if_relatime(100, base_ns + 3_599_000_000_000));
+        assert!(cache.drain_touched_inos(512).is_empty());
+
+        // At >= 3600s elapsed -> marks bit 7 and deduplicates repeated reads!
+        let later_ns = base_ns + LAZY_RELATIME_INTERVAL_NS + 1;
+        assert!(cache.mark_inode_touched_if_relatime(100, later_ns));
+        assert!(
+            !cache.mark_inode_touched_if_relatime(100, later_ns + 10_000),
+            "repeated read must deduplicate via FLAG_TOUCHED_LOCAL"
+        );
+        assert!(cache.get_inode_any(100).unwrap().touched_local());
+
+        // Mark all 600 inodes; heartbeat drain caps strictly at 512 unique entries per batch.
+        for ino in 100u64..700 {
+            let _ = cache.mark_inode_touched_if_relatime(ino, later_ns);
+        }
+        let batch1 = cache.drain_touched_inos(512);
+        assert_eq!(batch1.len(), 512);
+        let uniq1: HashSet<u64> = batch1.iter().copied().collect();
+        assert_eq!(uniq1.len(), 512, "drained touched_inos must be deduplicated");
+        assert!(
+            !cache.get_inode_any(batch1[0]).unwrap().touched_local(),
+            "drain must clear FLAG_TOUCHED_LOCAL"
+        );
+
+        let batch2 = cache.drain_touched_inos(512);
+        assert_eq!(batch2.len(), 88);
+        assert!(cache.drain_touched_inos(512).is_empty());
     }
 }

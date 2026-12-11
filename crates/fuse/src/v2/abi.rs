@@ -1339,7 +1339,7 @@ impl Default for FuseInitConfig {
             splice: true,
             readdirplus: true,
             explicit_inval_data: true,
-            posix_acl: false,
+            posix_acl: true,
             passthrough: true,
             max_stack_depth: 1,
             over_io_uring: false,
@@ -1876,7 +1876,15 @@ mod tests {
             ..Default::default()
         };
         assert!(!cfg.over_io_uring, "io_uring must default to false");
+        assert!(cfg.posix_acl, "FUSE_POSIX_ACL must default to true for dtfs.ko parity");
         let (out, len, caps) = negotiate_init(&make_in(36, base_6_0, 131_072), &cfg).unwrap();
+        assert!(!caps.posix_acl, "posix_acl stays off if kernel omits FUSE_POSIX_ACL");
+        let (_, _, caps_acl) =
+            negotiate_init(&make_in(36, base_6_0 | FUSE_POSIX_ACL, 131_072), &cfg).unwrap();
+        assert!(
+            caps_acl.posix_acl,
+            "default FuseInitConfig must negotiate FUSE_POSIX_ACL when kernel supports it"
+        );
         assert_eq!(len, 64);
         assert_eq!(out.minor, 36);
         assert_eq!(out.max_pages, 256);

@@ -83,6 +83,20 @@ pub struct MountOptions {
     /// Optional `statfs_usage` kernel mount option (`path` or `mount_root`) so
     /// bind-mounted per-PV subtrees report per-PV usage on `statvfs(3)`/`df`.
     pub statfs_usage: Option<String>,
+    /// DTFS v0.3 in-kernel standalone local server transport (`-o transport=local`
+    /// paired with `dtfs_srv_local.ko`).
+    pub transport_local: bool,
+    /// Hard-limit & QoS & quota mount options passed through to `dtfs.ko` (v0.3.0).
+    pub max_dirty_bytes: Option<u64>,
+    pub max_cached_inodes: Option<u64>,
+    pub max_open_files: Option<u64>,
+    pub read_iops: Option<u64>,
+    pub write_iops: Option<u64>,
+    pub meta_iops: Option<u64>,
+    pub read_bytes_per_sec: Option<u64>,
+    pub write_bytes_per_sec: Option<u64>,
+    pub quota_bytes: Option<u64>,
+    pub quota_inodes: Option<u64>,
 }
 
 /// `cache_disk_path`/`bytes`/`percent`/`verify` per-mount overrides.  The
@@ -155,6 +169,17 @@ impl Default for MountOptions {
             cache_disk: CacheDiskOptions::default(),
             data_server: None,
             statfs_usage: None,
+            transport_local: false,
+            max_dirty_bytes: None,
+            max_cached_inodes: None,
+            max_open_files: None,
+            read_iops: None,
+            write_iops: None,
+            meta_iops: None,
+            read_bytes_per_sec: None,
+            write_bytes_per_sec: None,
+            quota_bytes: None,
+            quota_inodes: None,
         }
     }
 }
@@ -325,24 +350,39 @@ pub fn mount_data(
     root_ino: u64,
     options: &MountOptions,
 ) -> Result<CString> {
-    if token_fd < 0 || root_ino == 0 {
+    if (!options.transport_local && token_fd < 0) || root_ino == 0 {
         return Err(Error::new(
             libc::EINVAL,
             "invalid kernel mount fd/root/cache/slot budget",
         ));
     }
     options.validate()?;
-    let mut data = format!(
-        "addr={},port={},token_fd={},root_ino={},cache_bytes={},rpc_slots={},sock_buf_bytes={},dirty_age_ms={}",
-        server.ip(),
-        server.port(),
-        token_fd,
-        root_ino,
-        options.cache_bytes,
-        options.rpc_slots,
-        options.sock_buf_bytes,
-        options.dirty_age_ms
-    );
+    let mut data = if options.transport_local {
+        let mut s = format!(
+            "transport=local,root_ino={},cache_bytes={},rpc_slots={},sock_buf_bytes={},dirty_age_ms={}",
+            root_ino,
+            options.cache_bytes,
+            options.rpc_slots,
+            options.sock_buf_bytes,
+            options.dirty_age_ms
+        );
+        if token_fd >= 0 {
+            s.push_str(&format!(",token_fd={token_fd}"));
+        }
+        s
+    } else {
+        format!(
+            "addr={},port={},token_fd={},root_ino={},cache_bytes={},rpc_slots={},sock_buf_bytes={},dirty_age_ms={}",
+            server.ip(),
+            server.port(),
+            token_fd,
+            root_ino,
+            options.cache_bytes,
+            options.rpc_slots,
+            options.sock_buf_bytes,
+            options.dirty_age_ms
+        )
+    };
     if !options.meta_batch {
         data.push_str(",meta_batch=off");
     }
@@ -390,6 +430,36 @@ pub fn mount_data(
     if let Some(usage) = &options.statfs_usage {
         data.push_str(&format!(",statfs_usage={usage}"));
     }
+    if let Some(v) = options.max_dirty_bytes {
+        data.push_str(&format!(",max_dirty_bytes={v}"));
+    }
+    if let Some(v) = options.max_cached_inodes {
+        data.push_str(&format!(",max_cached_inodes={v}"));
+    }
+    if let Some(v) = options.max_open_files {
+        data.push_str(&format!(",max_open_files={v}"));
+    }
+    if let Some(v) = options.read_iops {
+        data.push_str(&format!(",read_iops={v}"));
+    }
+    if let Some(v) = options.write_iops {
+        data.push_str(&format!(",write_iops={v}"));
+    }
+    if let Some(v) = options.meta_iops {
+        data.push_str(&format!(",meta_iops={v}"));
+    }
+    if let Some(v) = options.read_bytes_per_sec {
+        data.push_str(&format!(",read_bytes_per_sec={v}"));
+    }
+    if let Some(v) = options.write_bytes_per_sec {
+        data.push_str(&format!(",write_bytes_per_sec={v}"));
+    }
+    if let Some(v) = options.quota_bytes {
+        data.push_str(&format!(",quota_bytes={v}"));
+    }
+    if let Some(v) = options.quota_inodes {
+        data.push_str(&format!(",quota_inodes={v}"));
+    }
     CString::new(data).map_err(|_| Error::new(libc::EINVAL, "invalid kernel mount options"))
 }
 fn io_error(error: std::io::Error) -> Error {
@@ -405,9 +475,21 @@ pub fn ensure_registered() -> Result<()> {
     }
     Ok(())
 }
+#[allow(dead_code)]
 pub fn mount(
     server: SocketAddrV4,
     token_file: &File,
+    root_ino: u64,
+    target: &Path,
+    options: &MountOptions,
+    readonly: bool,
+) -> Result<()> {
+    mount_optional_token(server, Some(token_file), root_ino, target, options, readonly)
+}
+
+pub fn mount_optional_token(
+    server: SocketAddrV4,
+    token_file: Option<&File>,
     root_ino: u64,
     target: &Path,
     options: &MountOptions,
@@ -432,23 +514,33 @@ pub fn mount(
             "kernel mount target must be an existing real directory",
         ));
     }
-    let token_info = token_file.metadata().map_err(io_error)?;
-    if !token_info.is_file() {
+    let token_fd = if let Some(tf) = token_file {
+        let token_info = tf.metadata().map_err(io_error)?;
+        if !token_info.is_file() {
+            return Err(Error::new(
+                libc::EINVAL,
+                "kernel token fd must refer to a regular credential file",
+            ));
+        }
+        if token_info.len() == 0 || token_info.len() > 4096 {
+            return Err(Error::new(
+                libc::EFBIG,
+                "kernel credential file must contain 1..4096 bytes",
+            ));
+        }
+        tf.as_raw_fd()
+    } else if options.transport_local {
+        -1
+    } else {
         return Err(Error::new(
             libc::EINVAL,
-            "kernel token fd must refer to a regular credential file",
+            "kernel mount requires --token-file unless --local-server is enabled",
         ));
-    }
-    if token_info.len() == 0 || token_info.len() > 4096 {
-        return Err(Error::new(
-            libc::EFBIG,
-            "kernel credential file must contain 1..4096 bytes",
-        ));
-    }
+    };
     let target = CString::new(target.as_os_str().as_bytes())
         .map_err(|_| Error::new(libc::EINVAL, "NUL in mount target"))?;
     let filesystem = c"dtfs";
-    let data = mount_data(server, token_file.as_raw_fd(), root_ino, options)?;
+    let data = mount_data(server, token_fd, root_ino, options)?;
     // SAFETY: all strings are NUL-terminated and alive until mount returns; token_file
     // remains open in this calling process, allowing the driver to fget(token_fd).
     let result = unsafe {
@@ -1590,5 +1682,49 @@ mod tests {
         assert_eq!(mount_type(text, "/mnt/work").as_deref(), Some("fuse.dtfs"));
         assert_eq!(mount_type(text, "/mnt/work/").as_deref(), Some("fuse.dtfs"));
         assert_eq!(mount_type(text, "/mnt/over").as_deref(), Some("tmpfs"));
+    }
+
+    #[test]
+    fn v030_transport_local_and_hard_limit_qos_quota_mount_data() {
+        let dummy_srv = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7942);
+        let opts = MountOptions {
+            cache_bytes: 128 * 1024 * 1024,
+            transport_local: true,
+            max_dirty_bytes: Some(64 * 1024 * 1024),
+            max_cached_inodes: Some(32_768),
+            max_open_files: Some(4_096),
+            read_iops: Some(20_000),
+            write_iops: Some(10_000),
+            meta_iops: Some(50_000),
+            read_bytes_per_sec: Some(500_000_000),
+            write_bytes_per_sec: Some(250_000_000),
+            quota_bytes: Some(10 * 1024 * 1024 * 1024),
+            quota_inodes: Some(100_000),
+            ..MountOptions::default()
+        };
+        let rendered = mount_data(dummy_srv, -1, 1, &opts)
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert!(rendered.starts_with("transport=local,root_ino=1,"));
+        assert!(!rendered.contains("addr="));
+        assert!(!rendered.contains("token_fd="));
+        for expected in [
+            "max_dirty_bytes=67108864",
+            "max_cached_inodes=32768",
+            "max_open_files=4096",
+            "read_iops=20000",
+            "write_iops=10000",
+            "meta_iops=50000",
+            "read_bytes_per_sec=500000000",
+            "write_bytes_per_sec=250000000",
+            "quota_bytes=10737418240",
+            "quota_inodes=100000",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "expected {expected} in mount_data: {rendered}"
+            );
+        }
     }
 }

@@ -15,9 +15,27 @@
 #include <linux/jiffies.h>
 #include <linux/wait.h>
 #include <linux/xarray.h>
+#include <linux/kobject.h>
+#include <linux/rcupdate.h>
 #include "dtf1_proto.h"
 #include "dtfs_cache_disk.h"
 #include "dtfs_local_transport.h"
+
+#define DTFS_MAX_CACHED_INODES_DEFAULT   131072ULL
+#define DTFS_MAX_CACHED_DENTRIES_DEFAULT 262144ULL
+#define DTFS_MAX_OPEN_FILES_DEFAULT      65536U
+#define DTFS_DIRTY_ADMIT_MS_DEFAULT      5000U
+#define DTFS_JOURNAL_ADMIT_MS_DEFAULT    30000U
+#define DTFS_WB_CAP_RETRIES_MAX          3U
+#define DTFS_DISK_SHARDS                 256U
+
+struct dtfs_acl_table {
+ struct rcu_head rcu;
+ u32 mode;
+ u32 default_effect;
+ u32 count;
+ struct dtfs_acl_rule_pod rules[];
+};
 
 #define DTFS_TIMEOUT (30 * HZ)
 #define DTFS_MAX_SLOTS 64U
@@ -266,6 +284,7 @@ struct dtfs_journal_rec {
   * names the previous server generation's ino/dir space (a restart wiped
   * it); the journal worker retires such records instead of applying them. */
  u64 epoch;
+ u64 budget_charge;
  u32 type;
  u32 body_len;
  s32 drop_err;
@@ -388,11 +407,13 @@ struct dtfs_disk_hdr {
  * file alive while eviction/invalidation removes it from the index. */
 struct dtfs_disk_entry {
  struct hlist_node node;
+ struct hlist_node ino_node;
  struct list_head lru;
  u64 ino, offset;
  /* H4: claim grant epoch this block was fetched under (see rcache). */
  u64 server_epoch;
  u32 len;
+ u32 meta_charge;
  atomic_t refs;
  bool dead;
  char name[DTFS_DISK_NAME_MAX];
@@ -407,8 +428,10 @@ struct dtfs_disk_store {
  unsigned int percent;
  u64 min_free, block_bytes;
  u64 capacity, used;
+ u64 meta_used, meta_cap;        /* entry metadata bytes charged to node pool */
  u64 pool_id;
  struct hlist_head buckets[DTFS_PROV_BUCKETS];
+ struct hlist_head ino_buckets[DTFS_PROV_BUCKETS];
  struct list_head lru;
  atomic64_t seq;                 /* unique file names within this load */
  struct workqueue_struct *wq;    /* single-thread fills + file deletes */
@@ -1177,6 +1200,82 @@ struct dtfs_sb {
   * two concurrently loaded DTFS-derived modules from colliding on the same
   * directory name. */
  struct list_head mount_node;
+
+ /* v0.3: mount-private live inode index & cursor sweeps (eliminates O(N^2)
+  * s_inode_list_lock head-restarting soft lockups at 50M files). */
+ struct xarray live_inodes;
+ unsigned long reclaim_cursor;
+ unsigned long coherence_inval_cursor;
+
+ /* v0.3: FUSE v2 steady-state memory model — bounded clean unopened LRU and
+  * targeted 2s dentry/inode trimmer. */
+ spinlock_t clean_lru_lock;
+ struct list_head clean_lru;
+ atomic64_t cached_dentries;
+ struct delayed_work meta_trim_work;
+ bool meta_trim_initialized;
+ atomic64_t ev_meta_trim_pruned;
+
+ /* v0.3: hard non-advisory limits, GCRA QoS, quotas, RCU prefix ACLs. */
+ u64 max_dirty_bytes;
+ u32 dirty_admit_ms;
+ u32 max_inflight_rpcs;
+ u64 max_inflight_bytes;
+ atomic_t inflight_rpcs;
+ atomic64_t inflight_bytes;
+ wait_queue_head_t inflight_wait;
+ u64 max_cached_inodes;
+ u64 max_cached_dentries;
+ u32 max_open_files;
+ atomic_t open_files_live;
+ u64 read_bytes_per_sec;
+ u64 write_bytes_per_sec;
+ u64 read_iops;
+ u64 write_iops;
+ u64 meta_iops;
+ spinlock_t gcra_lock;
+ struct dtfs_gcra gcra_read_iops;
+ struct dtfs_gcra gcra_write_iops;
+ struct dtfs_gcra gcra_meta_iops;
+ struct dtfs_gcra gcra_read_bw;
+ struct dtfs_gcra gcra_write_bw;
+ u64 quota_bytes;
+ u64 quota_inodes;
+ atomic64_t quota_used_bytes;
+ atomic64_t quota_used_inodes;
+ u32 acl_mode;
+ u32 acl_default;
+ struct mutex acl_lock;
+ struct dtfs_acl_table __rcu *acl_table;
+ bool sha256_raw;
+
+ /* v0.3: in-kernel zero-copy local transport (`-o transport=local`). */
+ bool transport_local;
+ const struct dtfs_local_transport_ops *local_ops;
+ struct dtfs_local_session *local_sess;
+
+ /* v0.3: observability counters + /sys/fs/dtfs/<id> + /proc/dtfs-<id>/{limits,acl}. */
+ atomic64_t ev_wb_terminal_errors;
+ atomic64_t ev_quota_denied;
+ atomic64_t ev_open_files_denied;
+ atomic64_t ev_dirty_hard_denied;
+ atomic64_t ev_inflight_denied;
+ atomic64_t ev_qos_throttled;
+ atomic64_t ev_acl_denied;
+ atomic64_t ev_acl_audited;
+ atomic64_t ev_write_gen_wraps;
+ struct kobject kobj;
+ bool kobj_registered;
+ struct completion kobj_unreg;
+ struct proc_dir_entry *proc_limits;
+ struct proc_dir_entry *proc_acl;
+ spinlock_t local_coh_lock;
+ u64 local_coh_inos[64];
+ u32 local_coh_count;
+ bool local_coh_full;
+ bool local_coh_policy;
+ struct work_struct local_coh_work;
+ bool local_coh_initialized;
 };
 struct dtfs_dedup_entry {
  struct list_head node;
@@ -1241,6 +1340,15 @@ struct dtfs_inode {
  u64 live_fh;
  bool wb_stale;
  atomic64_t acl_charge;
+ atomic64_t acl_access_charge;
+ atomic64_t acl_default_charge;
+ bool stale;                  /* DTFS_I_STALE: journal rejected / invalidated */
+ int async_err;               /* pending async journal/writeback error */
+ u32 wb_cap_retries;          /* bounded ENOSPC/EDQUOT retry counter */
+ struct list_head clean_lru_node;
+ bool on_clean_lru;
+ bool live_inodes_registered;
+ unsigned long last_touch_jiffies;
  /* Bumped on every content change (buffered/mmap write, truncate); rcache
   * entries carry the value from their fill and are rejected on mismatch, so
   * write paths never take the node-global rcache mutex.  Each instantiation
@@ -1386,7 +1494,7 @@ struct dtfs_inode {
  u64 server_gen;
  u64 inval_seq;
 };
-struct dtfs_file { u64 fh; bool borrowed; };
+struct dtfs_file { u64 fh; bool borrowed; bool counted_open; };
 static inline struct dtfs_sb *DTFS_SB(struct super_block *sb) { return sb->s_fs_info; }
 static inline struct dtfs_inode *DTFS_I(struct inode *inode) { return container_of(inode, struct dtfs_inode, vfs); }
 /* True iff this mount currently operates on the single-writer fast path

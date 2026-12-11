@@ -1,7 +1,9 @@
 //! Bounded synchronous DTFS transport shared by CLI, FUSE and CSI helpers.
 //! A Client is a mount session; cloning it shares inflight and bandwidth budgets.
+pub mod auth;
 mod claim;
 mod local_disk_cache;
+pub mod local_ffi;
 mod meta_batch;
 mod peer;
 mod peer_executor;
@@ -29,6 +31,11 @@ pub struct PeerReadCacheStat {
     pub misses: u64,
     pub bytes_saved: u64,
 }
+pub use local_ffi::{
+    DtfsCookieEntryC, DtfsInvalCallback, DtfsInvalEventC, DtfsListCookieOutC, DtfsLocalHandle,
+    DtfsLocalVtable, DtfsOwnedBufC, DtfsSliceC, DtfsStatC, DtfsStatFsC, LocalInvalEvent,
+    LocalInvalEventKind, LocalServerFfi, LocalServerLoadOptions, DTFS_LOCAL_ABI_VERSION,
+};
 pub use meta_batch::{
     AsyncMetaBatchStats, AsyncMetaBatcher, AsyncMetaExecutor, BoxMetaBatchFuture, MetaBatcher,
     MetaOp, MetaOutcome, DEFAULT_ASYNC_MAX_INFLIGHT, DEFAULT_ASYNC_MAX_PENDING, MAX_BATCH_BYTES,
@@ -37,8 +44,8 @@ pub use meta_batch::{
 use peer_write::RawWriteBody;
 pub use prefetch::{BlobMeta, PrefetchCache, Snapshot as PrefetchSnapshot};
 pub use proto::{
-    pb, CookieEntry, FuseClient, ListCookiePage, ReplyErrno, DEFAULT_RPC_CONCURRENCY,
-    DEFAULT_RPC_CONNECTIONS, DEFAULT_RPC_ENDPOINT, LIST_MAX_ENTRIES,
+    pb, CookieEntry, FuseClient, FuseTransport, ListCookiePage, ReplyErrno,
+    DEFAULT_RPC_CONCURRENCY, DEFAULT_RPC_CONNECTIONS, DEFAULT_RPC_ENDPOINT, LIST_MAX_ENTRIES,
 };
 use reqwest::blocking::Body;
 use reqwest::StatusCode;

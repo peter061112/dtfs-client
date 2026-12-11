@@ -13,6 +13,7 @@
 
 use crate::config::Config;
 use crate::metrics::Metrics;
+use crate::qos::AtomicGcraLimiter;
 use bytes::Bytes;
 use dtfs_proto_types::{
     direct::{DirectBucketTarget, DirectObjectLoc, DirectStorageLayout, DIRECT_MAX_PACK_BYTES},
@@ -187,6 +188,7 @@ struct PackBlobCache {
     entries: HashMap<String, (Arc<Vec<u8>>, u64, usize)>,
     order: BTreeMap<u64, String>,
     used_bytes: usize,
+    base_max_bytes: usize,
     max_bytes: usize,
     max_entries: usize,
     seq: u64,
@@ -202,10 +204,36 @@ impl PackBlobCache {
             entries: HashMap::new(),
             order: BTreeMap::new(),
             used_bytes: 0,
+            base_max_bytes: max_bytes,
             max_bytes,
             max_entries,
             seq: 0,
         }
+    }
+
+    fn set_max_bytes(&mut self, new_max: usize) {
+        self.max_bytes = new_max;
+        let mut evicted_any = false;
+        while !self.entries.is_empty() && self.used_bytes > self.max_bytes {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((_, _, evicted_cost)) = self.entries.remove(&oldest_key) {
+                self.used_bytes = self.used_bytes.saturating_sub(evicted_cost);
+                evicted_any = true;
+            }
+        }
+        if evicted_any {
+            self.shrink_if_sparse();
+        }
+    }
+
+    fn halve_limit(&mut self) {
+        self.set_max_bytes(self.base_max_bytes / 2);
+    }
+
+    fn restore_limit(&mut self) {
+        self.max_bytes = self.base_max_bytes;
     }
 
     #[inline]
@@ -462,62 +490,33 @@ impl Drop for PutFlightLeader {
 
 const RECENT_RANGE_PACKS_CAP: usize = 256;
 
-/// Asynchronous GCRA network rate limiter in bits/second.
+/// Lock-free asynchronous GCRA network rate limiter in bits/second.
 /// - `rate == None`: unlimited (zero-overhead fast path).
 /// - `rate == Some(0)`: transfer direction paused (`EAGAIN`), matching `dtfs-client` and `dtfs.ko`.
-/// - `rate == Some(bps)`: paces cumulative bytes transferred at `bps / 8` bytes/sec.
+/// - `rate == Some(bps)`: paces cumulative bytes transferred at `bps / 8` bytes/sec via `AtomicU64` CAS.
 struct AsyncRateLimiter {
-    rate_bps: Option<u64>,
-    next_slot: Mutex<tokio::time::Instant>,
+    inner: AtomicGcraLimiter,
 }
 
 impl AsyncRateLimiter {
     fn new(rate_bps: Option<u64>) -> Self {
         Self {
-            rate_bps,
-            next_slot: Mutex::new(tokio::time::Instant::now()),
+            inner: AtomicGcraLimiter::new(rate_bps, 0),
         }
+    }
+
+    fn set_rate(&self, rate_bps: Option<u64>) {
+        self.inner.set_rate(rate_bps);
     }
 
     fn check_paused(&self) -> Result<()> {
-        if self.rate_bps == Some(0) {
-            return Err(Error::new(libc::EAGAIN, "transfer direction paused"));
-        }
-        Ok(())
+        self.inner.check_paused()
     }
 
     async fn charge(&self, bytes: usize, max_wait: Duration) -> Result<u64> {
-        self.check_paused()?;
-        if bytes == 0 {
-            return Ok(0);
-        }
-        let Some(bps) = self.rate_bps else {
-            return Ok(0);
-        };
-        let nanos = ((bytes as u128)
-            .saturating_mul(8)
-            .saturating_mul(1_000_000_000))
-            .div_ceil(bps as u128);
-        let dur = Duration::from_nanos(nanos.min(u64::MAX as u128) as u64);
-        if dur > max_wait {
-            return Err(Error::new(libc::EAGAIN, "transfer exceeds rate deadline"));
-        }
-        let delay = {
-            let now = tokio::time::Instant::now();
-            let mut next = self.next_slot.lock().unwrap_or_else(|e| e.into_inner());
-            let start = (*next).max(now);
-            let end = start + dur;
-            let wait = end.saturating_duration_since(now);
-            if wait > max_wait {
-                return Err(Error::new(libc::EAGAIN, "rate queue budget exhausted"));
-            }
-            *next = end;
-            wait
-        };
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
-        Ok(delay.as_millis() as u64)
+        let bits = (bytes as u64).saturating_mul(8);
+        let wait_ns = self.inner.charge_async(bits, max_wait).await?;
+        Ok(wait_ns / 1_000_000)
     }
 }
 
@@ -562,6 +561,32 @@ impl BosPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    /// Halve the `PackBlobCache` byte ceiling and immediately evict excess entries (RSS soft >= 80%).
+    pub fn halve_pack_cache(&self) {
+        self.pack_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .halve_limit();
+    }
+
+    /// Restore the `PackBlobCache` byte ceiling to its configured baseline.
+    pub fn restore_pack_cache_limit(&self) {
+        self.pack_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore_limit();
+    }
+
+    /// Dynamically adjust the lock-free BOS read transfer rate (bits/sec).
+    pub fn set_read_rate_bps(&self, rate_bps: Option<u64>) {
+        self.read_limiter.set_rate(rate_bps);
+    }
+
+    /// Dynamically adjust the lock-free BOS write transfer rate (bits/sec).
+    pub fn set_write_rate_bps(&self, rate_bps: Option<u64>) {
+        self.write_limiter.set_rate(rate_bps);
     }
 
     /// Periodic low-overhead maintenance: shrinks sparse pack cache & single-flight maps.

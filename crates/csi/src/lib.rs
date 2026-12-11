@@ -1284,6 +1284,29 @@ fn validate_parameters(p: &BTreeMap<String, String>) -> Result<(), Status> {
                     return Err(invalid("bind_profile must match [A-Za-z0-9_-]{1,64}"));
                 }
             }
+            // v0.3.0 hard-limit, QoS & quota StorageClass parameters (supported on BOTH
+            // driver=kernel (`dtfs.ko` + `dtfs-clientd`) and driver=fuse (`dtfs-fuse` v2)).
+            "max_dirty_bytes" | "quota_bytes" | "max_rss_bytes" => {
+                let n = shared_mount::parse_byte_quantity(v).map_err(|msg| invalid(&msg))?;
+                if k == "max_dirty_bytes" && n == 0 {
+                    return Err(invalid("max_dirty_bytes must be >= 1"));
+                }
+            }
+            "read_bytes_per_sec" | "write_bytes_per_sec" => {
+                shared_mount::parse_bytes_per_sec(v).map_err(|msg| invalid(&msg))?;
+            }
+            "max_cached_inodes" | "max_open_files" => {
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| invalid(&format!("invalid {k}")))?;
+                if n == 0 {
+                    return Err(invalid(&format!("{k} must be >= 1")));
+                }
+            }
+            "read_iops" | "write_iops" | "quota_inodes" => {
+                v.parse::<u64>()
+                    .map_err(|_| invalid(&format!("invalid {k}")))?;
+            }
             // Recorded in the volume context in this batch; the inline
             // provisioner consumes it when it creates the reflink clone.
             "snap-from" => {}
@@ -1404,6 +1427,115 @@ fn validate_parameters(p: &BTreeMap<String, String>) -> Result<(), Status> {
     Ok(())
 }
 
+/// Propagate v0.3.0 hard-limit, QoS & quota StorageClass parameters from a raw parameter
+/// map onto a `dtfs mount` command for BOTH `driver=kernel` and `driver=fuse`.
+fn append_hard_limit_and_qos_params(cmd: &mut Command, params: &BTreeMap<String, String>) {
+    if let Some(raw) = params.get("max_dirty_bytes") {
+        if let Ok(v) = shared_mount::parse_byte_quantity(raw) {
+            cmd.arg("--max-dirty-bytes").arg(v.to_string());
+        }
+    }
+    if let Some(v) = params.get("max_cached_inodes") {
+        cmd.arg("--max-cached-inodes").arg(v);
+    }
+    if let Some(v) = params.get("max_open_files") {
+        cmd.arg("--max-open-files").arg(v);
+    }
+    if let Some(v) = params.get("read_iops") {
+        cmd.arg("--max-read-iops").arg(v);
+    }
+    if let Some(v) = params.get("write_iops") {
+        cmd.arg("--max-write-iops").arg(v);
+    }
+    if let Some(raw) = params.get("read_bytes_per_sec") {
+        if let Ok(v) = shared_mount::parse_bytes_per_sec(raw) {
+            cmd.arg("--max-read-bps").arg(v.to_string());
+        }
+    }
+    if let Some(raw) = params.get("write_bytes_per_sec") {
+        if let Ok(v) = shared_mount::parse_bytes_per_sec(raw) {
+            cmd.arg("--max-write-bps").arg(v.to_string());
+        }
+    }
+    if let Some(raw) = params.get("quota_bytes") {
+        if let Ok(v) = shared_mount::parse_byte_quantity(raw) {
+            cmd.arg("--quota-bytes").arg(v.to_string());
+        }
+    }
+    if let Some(v) = params.get("quota_inodes") {
+        cmd.arg("--quota-files").arg(v);
+    }
+    if let Some(raw) = params.get("max_rss_bytes") {
+        if let Ok(v) = shared_mount::parse_byte_quantity(raw) {
+            cmd.arg("--max-rss-bytes").arg(v.to_string());
+        }
+    }
+}
+
+/// Propagate v0.3.0 hard-limit, QoS & quota fields from `SharedMountSpec` onto a
+/// `dtfs mount` command (shared-mount path, used for BOTH `driver=kernel` and `driver=fuse`).
+fn append_shared_spec_hard_limit_args(
+    cmd: &mut Command,
+    spec: &shared_mount::SharedMountSpec,
+) {
+    if let Some(v) = spec.max_dirty_bytes {
+        cmd.arg("--max-dirty-bytes").arg(v.to_string());
+    }
+    if let Some(v) = spec.max_cached_inodes {
+        cmd.arg("--max-cached-inodes").arg(v.to_string());
+    }
+    if let Some(v) = spec.max_open_files {
+        cmd.arg("--max-open-files").arg(v.to_string());
+    }
+    if let Some(v) = spec.read_iops {
+        cmd.arg("--max-read-iops").arg(v.to_string());
+    }
+    if let Some(v) = spec.write_iops {
+        cmd.arg("--max-write-iops").arg(v.to_string());
+    }
+    if let Some(v) = spec.read_bytes_per_sec {
+        cmd.arg("--max-read-bps").arg(v.to_string());
+    }
+    if let Some(v) = spec.write_bytes_per_sec {
+        cmd.arg("--max-write-bps").arg(v.to_string());
+    }
+    if let Some(v) = spec.quota_bytes {
+        cmd.arg("--quota-bytes").arg(v.to_string());
+    }
+    if let Some(v) = spec.quota_inodes {
+        cmd.arg("--quota-files").arg(v.to_string());
+    }
+    if let Some(v) = spec.max_rss_bytes {
+        cmd.arg("--max-rss-bytes").arg(v.to_string());
+    }
+}
+
+/// Apply v0.3.0 hard-limit & QoS fields from `SharedMountSpec` to a per-mount `dtfs-clientd`
+/// JSON configuration object.
+fn apply_shared_spec_to_clientd_json(
+    cfg_json: &mut Value,
+    spec: &shared_mount::SharedMountSpec,
+) {
+    if let Some(v) = spec.max_dirty_bytes {
+        cfg_json["max_dirty_bytes_total"] = json!(v);
+    }
+    if let Some(v) = spec.read_iops {
+        cfg_json["max_read_iops"] = json!(v);
+    }
+    if let Some(v) = spec.write_iops {
+        cfg_json["max_write_iops"] = json!(v);
+    }
+    if let Some(v) = spec.read_bytes_per_sec {
+        cfg_json["max_read_bytes_per_sec"] = json!(v);
+    }
+    if let Some(v) = spec.write_bytes_per_sec {
+        cfg_json["max_write_bytes_per_sec"] = json!(v);
+    }
+    if let Some(v) = spec.max_rss_bytes {
+        cfg_json["max_rss_bytes"] = json!(v);
+    }
+}
+
 fn append_kernel_mount_args(
     cmd: &mut Command,
     contract: &MountContract,
@@ -1415,6 +1547,7 @@ fn append_kernel_mount_args(
     if let Some(local_meta) = contract.local_meta_value("kernel") {
         cmd.arg("--local-meta").arg(local_meta);
     }
+    append_hard_limit_and_qos_params(cmd, params);
 }
 
 /// Deterministic per-volume subdirectory under the StorageClass `cache_dir`
@@ -1521,6 +1654,7 @@ fn append_fuse_transport_args(
     if let Some(value) = params.get("coherence_endpoint") {
         cmd.arg("--coherence-endpoint").arg(value);
     }
+    append_hard_limit_and_qos_params(cmd, params);
 }
 
 fn effective_rate(p: &BTreeMap<String, String>, direction: &str) -> Result<Option<u64>, Status> {
@@ -1984,6 +2118,7 @@ impl Driver {
                 if let Some(w) = spec.write_bps {
                     cfg_json["write_bps"] = json!(w);
                 }
+                apply_shared_spec_to_clientd_json(&mut cfg_json, &spec);
                 std::fs::write(
                     &cfg_path,
                     serde_json::to_vec_pretty(&cfg_json).map_err(internal)?,
@@ -2074,6 +2209,7 @@ impl Driver {
                     cmd.arg("--write-bps").arg(w.to_string());
                 }
             }
+            append_shared_spec_hard_limit_args(&mut cmd, &spec);
             cmd.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::inherit());
@@ -2166,6 +2302,7 @@ impl Driver {
             if let Some(v) = &spec.fuse_splice {
                 cmd.arg("--fuse-splice").arg(v);
             }
+            append_shared_spec_hard_limit_args(&mut cmd, &spec);
             if let Some(milli) = spec.cpu_limit_milli {
                 cmd.env(
                     "TOKIO_WORKER_THREADS",
@@ -7755,5 +7892,122 @@ mod tests {
             .contains_key(&stage_path.to_string_lossy().into_owned()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v030_csi_validates_and_propagates_hard_limits_qos_and_quotas_to_kernel_and_fuse() {
+        let mut params = BTreeMap::new();
+        params.insert("max_dirty_bytes".into(), "512Mi".into());
+        params.insert("max_cached_inodes".into(), "65536".into());
+        params.insert("max_open_files".into(), "8192".into());
+        params.insert("read_iops".into(), "20000".into());
+        params.insert("write_iops".into(), "10000".into());
+        params.insert("read_bytes_per_sec".into(), "500MB/s".into());
+        params.insert("write_bytes_per_sec".into(), "250MiB/s".into());
+        params.insert("quota_bytes".into(), "10Gi".into());
+        params.insert("quota_inodes".into(), "100000".into());
+        params.insert("max_rss_bytes".into(), "2Gi".into());
+
+        // Valid for both driver=kernel and driver=fuse.
+        for driver in ["kernel", "fuse"] {
+            let mut p = params.clone();
+            p.insert("driver".into(), driver.into());
+            validate_parameters(&p)
+                .unwrap_or_else(|e| panic!("validate_parameters failed for {driver}: {e}"));
+        }
+
+        // Invalid values rejected fail-closed.
+        for (k, bad) in [
+            ("max_dirty_bytes", "0"),
+            ("max_cached_inodes", "0"),
+            ("max_open_files", "0"),
+            ("read_iops", "not-a-number"),
+            ("write_bytes_per_sec", "bogus"),
+            ("max_rss_bytes", "invalid"),
+        ] {
+            let mut bad_p = params.clone();
+            bad_p.insert("driver".into(), "fuse".into());
+            bad_p.insert(k.into(), bad.into());
+            assert!(
+                validate_parameters(&bad_p).is_err(),
+                "expected {k}={bad} to fail validation"
+            );
+        }
+
+        let expected_pairs = [
+            ("--max-dirty-bytes", "536870912"),
+            ("--max-cached-inodes", "65536"),
+            ("--max-open-files", "8192"),
+            ("--max-read-iops", "20000"),
+            ("--max-write-iops", "10000"),
+            ("--max-read-bps", "500000000"),
+            ("--max-write-bps", "262144000"),
+            ("--quota-bytes", "10737418240"),
+            ("--quota-files", "100000"),
+            ("--max-rss-bytes", "2147483648"),
+        ];
+
+        // 1. Per-PVC kernel mount propagation (`append_kernel_mount_args`).
+        let mut kp = params.clone();
+        kp.insert("driver".into(), "kernel".into());
+        let kcontract = MountContract::parse(&kp).unwrap();
+        let mut kcmd = Command::new("dtfs");
+        append_kernel_mount_args(&mut kcmd, &kcontract, &kp);
+        let kargs: Vec<String> = kcmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for (flag, val) in expected_pairs {
+            let pos = kargs
+                .iter()
+                .position(|a| a == flag)
+                .unwrap_or_else(|| panic!("missing {flag} in kernel args: {kargs:?}"));
+            assert_eq!(kargs.get(pos + 1).map(String::as_str), Some(val));
+        }
+
+        // 2. Per-PVC FUSE v2 mount propagation (`append_fuse_transport_args`).
+        let mut fp = params.clone();
+        fp.insert("driver".into(), "fuse".into());
+        fp.insert("fuse_engine".into(), "v2".into());
+        let mut fcmd = Command::new("dtfs");
+        append_fuse_transport_args(&mut fcmd, &fp, "vol-test-1", None);
+        let fargs: Vec<String> = fcmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for (flag, val) in expected_pairs {
+            let pos = fargs
+                .iter()
+                .position(|a| a == flag)
+                .unwrap_or_else(|| panic!("missing {flag} in FUSE args: {fargs:?}"));
+            assert_eq!(fargs.get(pos + 1).map(String::as_str), Some(val));
+        }
+
+        // 3. SharedMountSpec propagation to BOTH `dtfs mount` AND `dtfs-clientd` JSON config.
+        let spec = shared_mount::SharedMountSpec::from_parameters("kernel", &kp, None, None).unwrap();
+        let mut scmd = Command::new("dtfs");
+        append_shared_spec_hard_limit_args(&mut scmd, &spec);
+        let sargs: Vec<String> = scmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for (flag, val) in expected_pairs {
+            let pos = sargs
+                .iter()
+                .position(|a| a == flag)
+                .unwrap_or_else(|| panic!("missing {flag} in shared args: {sargs:?}"));
+            assert_eq!(sargs.get(pos + 1).map(String::as_str), Some(val));
+        }
+        let mut clientd_cfg = json!({});
+        apply_shared_spec_to_clientd_json(&mut clientd_cfg, &spec);
+        assert_eq!(clientd_cfg["max_dirty_bytes_total"], 536_870_912u64);
+        assert_eq!(clientd_cfg["max_read_iops"], 20_000u64);
+        assert_eq!(clientd_cfg["max_write_iops"], 10_000u64);
+        assert_eq!(clientd_cfg["max_read_bytes_per_sec"], 500_000_000u64);
+        assert_eq!(clientd_cfg["max_write_bytes_per_sec"], 262_144_000u64);
+        assert_eq!(clientd_cfg["max_rss_bytes"], 2_147_483_648u64);
     }
 }

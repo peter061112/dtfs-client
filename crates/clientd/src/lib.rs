@@ -11,9 +11,16 @@ pub mod config;
 pub mod dtf1;
 pub mod meta_client;
 pub mod metrics;
+pub mod qos;
+pub mod rss_governor;
 pub mod write_buf;
 
 pub use buf_pool::{PackBufPool, PooledPackBuf};
+pub use qos::{AtomicGcraLimiter, ClientQosController, LocalQosLimits};
+pub use rss_governor::{
+    RssGovernor, RssGovernorHooks, RssPressureLevel, DEFAULT_CLIENTD_MAX_RSS_BYTES,
+    DEFAULT_FUSE_MAX_RSS_BYTES,
+};
 pub use write_buf::{DataEngine, ReadRequest, UploadedDirectChunks, PENDING_FLAG_RECENT_COMMIT};
 
 use std::{

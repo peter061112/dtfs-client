@@ -67,6 +67,16 @@ pub fn parse_byte_quantity(raw: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("byte quantity overflow {raw:?}"))
 }
 
+/// Parse a bytes-per-second limit (`"500000000"`, `"500MB/s"`, `"128MiB/s"`, `"2Gi"`).
+pub fn parse_bytes_per_sec(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    let stripped = s
+        .strip_suffix("/s")
+        .or_else(|| s.strip_suffix("/sec"))
+        .unwrap_or(s);
+    parse_byte_quantity(stripped)
+}
+
 /// Parse a network bandwidth limit into bits per second (`u64`).
 /// Accepts plain bits/sec integers (`"80000000"`) or suffixed values:
 /// `bps`, `Kbps`, `Mbps`, `Gbps`, `B/s`, `KB/s`, `MB/s`, `GB/s`, `KiB/s`, `MiB/s`, `GiB/s`.
@@ -177,6 +187,28 @@ pub struct SharedMountSpec {
     pub local_meta: Option<bool>,
     #[serde(default)]
     pub exclusive: bool,
+    /// DTFS v0.3 hard-limit, QoS & quota StorageClass parameters (omitted when unset so
+    /// existing `mount_id` hashes stay byte-identical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_dirty_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cached_inodes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_open_files: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_iops: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_iops: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_bytes_per_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_bytes_per_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_inodes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rss_bytes: Option<u64>,
 }
 
 /// Resolve the authoritative DTFS server parent directory for shared-mount volumes.
@@ -306,6 +338,62 @@ impl SharedMountSpec {
             .map(|v| v == "true")
             .unwrap_or(false);
 
+        let max_dirty_bytes = params
+            .get("max_dirty_bytes")
+            .map(|v| parse_byte_quantity(v).map_err(Status::invalid_argument))
+            .transpose()?;
+        let max_cached_inodes = params
+            .get("max_cached_inodes")
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid max_cached_inodes"))
+            })
+            .transpose()?;
+        let max_open_files = params
+            .get("max_open_files")
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid max_open_files"))
+            })
+            .transpose()?;
+        let read_iops = params
+            .get("read_iops")
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid read_iops"))
+            })
+            .transpose()?;
+        let write_iops = params
+            .get("write_iops")
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid write_iops"))
+            })
+            .transpose()?;
+        let read_bytes_per_sec = params
+            .get("read_bytes_per_sec")
+            .map(|v| parse_bytes_per_sec(v).map_err(Status::invalid_argument))
+            .transpose()?;
+        let write_bytes_per_sec = params
+            .get("write_bytes_per_sec")
+            .map(|v| parse_bytes_per_sec(v).map_err(Status::invalid_argument))
+            .transpose()?;
+        let quota_bytes = params
+            .get("quota_bytes")
+            .map(|v| parse_byte_quantity(v).map_err(Status::invalid_argument))
+            .transpose()?;
+        let quota_inodes = params
+            .get("quota_inodes")
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid quota_inodes"))
+            })
+            .transpose()?;
+        let max_rss_bytes = params
+            .get("max_rss_bytes")
+            .map(|v| parse_byte_quantity(v).map_err(Status::invalid_argument))
+            .transpose()?;
+
         Ok(Self {
             driver: driver.to_owned(),
             mount_key,
@@ -330,6 +418,16 @@ impl SharedMountSpec {
             fsync,
             local_meta,
             exclusive,
+            max_dirty_bytes,
+            max_cached_inodes,
+            max_open_files,
+            read_iops,
+            write_iops,
+            read_bytes_per_sec,
+            write_bytes_per_sec,
+            quota_bytes,
+            quota_inodes,
+            max_rss_bytes,
         })
     }
 
@@ -671,5 +769,37 @@ mod tests {
         let mut p_fuse = p_excl_a.clone();
         p_fuse.insert("driver".into(), "fuse".into());
         assert_eq!(shared_server_root_for_params("fuse", &p_fuse), "/volumes");
+    }
+
+    #[test]
+    fn v030_hard_limit_qos_and_quota_params_parse_and_affect_mount_id() {
+        let mut p = BTreeMap::new();
+        p.insert("driver".into(), "fuse".into());
+        p.insert("mount_key".into(), "limits-test".into());
+        let base = SharedMountSpec::from_parameters("fuse", &p, None, None).unwrap();
+
+        p.insert("max_dirty_bytes".into(), "512Mi".into());
+        p.insert("max_cached_inodes".into(), "65536".into());
+        p.insert("max_open_files".into(), "8192".into());
+        p.insert("read_iops".into(), "20000".into());
+        p.insert("write_iops".into(), "10000".into());
+        p.insert("read_bytes_per_sec".into(), "500MB/s".into());
+        p.insert("write_bytes_per_sec".into(), "250MiB/s".into());
+        p.insert("quota_bytes".into(), "10Gi".into());
+        p.insert("quota_inodes".into(), "100000".into());
+        p.insert("max_rss_bytes".into(), "2Gi".into());
+
+        let limited = SharedMountSpec::from_parameters("fuse", &p, None, None).unwrap();
+        assert_eq!(limited.max_dirty_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(limited.max_cached_inodes, Some(65_536));
+        assert_eq!(limited.max_open_files, Some(8_192));
+        assert_eq!(limited.read_iops, Some(20_000));
+        assert_eq!(limited.write_iops, Some(10_000));
+        assert_eq!(limited.read_bytes_per_sec, Some(500_000_000));
+        assert_eq!(limited.write_bytes_per_sec, Some(250 * 1024 * 1024));
+        assert_eq!(limited.quota_bytes, Some(10 * 1024 * 1024 * 1024));
+        assert_eq!(limited.quota_inodes, Some(100_000));
+        assert_eq!(limited.max_rss_bytes, Some(2 * 1024 * 1024 * 1024));
+        assert_ne!(base.mount_id(), limited.mount_id());
     }
 }

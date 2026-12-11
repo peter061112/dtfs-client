@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Metrics {
     // Required counters (consumed by scripts/bench_v02_compare.py)
     pub write_bytes_total: AtomicU64,
@@ -38,6 +38,12 @@ pub struct Metrics {
     pub writeback_permanent_errors_total: AtomicU64,
     pub bos_read_throttle_ms_total: AtomicU64,
     pub bos_write_throttle_ms_total: AtomicU64,
+    pub qos_throttled_ns_total: AtomicU64,
+    pub cas_skipped_low_free_total: AtomicU64,
+    pub dirty_backpressure_timeouts_total: AtomicU64,
+    pub rss_soft_events_total: AtomicU64,
+    pub rss_hard_events_total: AtomicU64,
+    pub dtf1_conn_rejected_total: AtomicU64,
 
     // Gauges
     pub dirty_bytes: AtomicU64,
@@ -45,12 +51,18 @@ pub struct Metrics {
     pub disk_cache_bytes: AtomicU64,
     pub known_durable_digests: AtomicU64,
     pub staged_bytes: AtomicU64,
+    pub spill_used_bytes: AtomicU64,
+    pub inflight_data_bytes: AtomicU64,
+    pub rss_bytes: AtomicU64,
+    pub rss_limit_bytes: AtomicU64,
     pub active_connections: AtomicU64,
     pub pending_enoent_chunks: AtomicU64,
     // Effective per-mountpoint configuration gauges
     pub ram_read_limit_bytes: AtomicU64,
     pub ram_write_limit_bytes: AtomicU64,
     pub disk_cache_limit_bytes: AtomicU64,
+    pub max_spill_limit_bytes: AtomicU64,
+    pub max_dirty_limit_bytes: AtomicU64,
     pub bos_pool_idle_limit: AtomicU64,
     pub bos_max_concurrency_limit: AtomicU64,
     pub read_bps_limit: AtomicU64,
@@ -94,6 +106,15 @@ impl Metrics {
             ),
             ("dtfs_clientd_bos_read_throttle_ms_total", &self.bos_read_throttle_ms_total),
             ("dtfs_clientd_bos_write_throttle_ms_total", &self.bos_write_throttle_ms_total),
+            ("dtfs_clientd_qos_throttled_ns_total", &self.qos_throttled_ns_total),
+            ("dtfs_clientd_cas_skipped_low_free_total", &self.cas_skipped_low_free_total),
+            (
+                "dtfs_clientd_dirty_backpressure_timeouts_total",
+                &self.dirty_backpressure_timeouts_total,
+            ),
+            ("dtfs_clientd_rss_soft_events_total", &self.rss_soft_events_total),
+            ("dtfs_clientd_rss_hard_events_total", &self.rss_hard_events_total),
+            ("dtfs_clientd_dtf1_conn_rejected_total", &self.dtf1_conn_rejected_total),
         ];
         for (name, metric) in counters {
             let val = metric.load(Ordering::Relaxed);
@@ -105,11 +126,17 @@ impl Metrics {
             ("dtfs_clientd_disk_cache_bytes", &self.disk_cache_bytes),
             ("dtfs_clientd_known_durable_digests", &self.known_durable_digests),
             ("dtfs_clientd_staged_bytes", &self.staged_bytes),
+            ("dtfs_clientd_spill_used_bytes", &self.spill_used_bytes),
+            ("dtfs_clientd_inflight_data_bytes", &self.inflight_data_bytes),
+            ("dtfs_clientd_rss_bytes", &self.rss_bytes),
+            ("dtfs_clientd_rss_limit_bytes", &self.rss_limit_bytes),
             ("dtfs_clientd_active_connections", &self.active_connections),
             ("dtfs_clientd_pending_enoent_chunks", &self.pending_enoent_chunks),
             ("dtfs_clientd_ram_read_limit_bytes", &self.ram_read_limit_bytes),
             ("dtfs_clientd_ram_write_limit_bytes", &self.ram_write_limit_bytes),
             ("dtfs_clientd_disk_cache_limit_bytes", &self.disk_cache_limit_bytes),
+            ("dtfs_clientd_max_spill_limit_bytes", &self.max_spill_limit_bytes),
+            ("dtfs_clientd_max_dirty_limit_bytes", &self.max_dirty_limit_bytes),
             ("dtfs_clientd_bos_pool_idle_limit", &self.bos_pool_idle_limit),
             ("dtfs_clientd_bos_max_concurrency_limit", &self.bos_max_concurrency_limit),
             ("dtfs_clientd_read_bps_limit", &self.read_bps_limit),

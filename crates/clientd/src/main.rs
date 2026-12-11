@@ -12,9 +12,10 @@ use dtfs_clientd::{
     install_glibc_arena_tuning,
     meta_client::MetaClient,
     metrics::Metrics,
+    rss_governor::{resolve_max_rss_bytes, RssGovernor, DEFAULT_CLIENTD_MAX_RSS_BYTES},
     serve_http,
     spawn_background_flusher,
-    write_buf::DataEngine,
+    write_buf::{DataEngine, DataEngineRssHooks},
 };
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
@@ -123,20 +124,35 @@ async fn run() -> dtfs_proto_types::Result<()> {
         Arc::clone(&metrics),
         layout.max_pack_bytes,
     )?;
+    if let Some(policy) = layout.policy.as_ref() {
+        engine.apply_effective_policy(policy);
+    }
 
     let dtf1_listener = TcpListener::bind(&cfg.listen_dtf1).await?;
     let http_listener = TcpListener::bind(&cfg.listen_http).await?;
+    let max_rss_bytes = resolve_max_rss_bytes(
+        (cfg.max_rss_bytes > 0).then_some(cfg.max_rss_bytes),
+        DEFAULT_CLIENTD_MAX_RSS_BYTES,
+    );
     eprintln!(
-        "dtfs-clientd ready: dtf1={} http={} server={} layout_epoch={} targets={} pack_target={}B",
+        "dtfs-clientd ready: dtf1={} http={} server={} layout_epoch={} targets={} pack_target={}B max_rss={}B",
         cfg.listen_dtf1,
         cfg.listen_http,
         cfg.server_http,
         layout.layout_epoch,
         layout.targets.len(),
-        cfg.pack_target_bytes
+        cfg.pack_target_bytes,
+        max_rss_bytes
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Spawn unified 500ms RSS governor.
+    let rss_gov = RssGovernor::new(max_rss_bytes);
+    let rss_handle = rss_gov.spawn(
+        DataEngineRssHooks::new(Arc::clone(&engine)),
+        shutdown_rx.clone(),
+    );
 
     // Spawn background flush task.
     let flush_handle = spawn_background_flusher(
@@ -167,6 +183,7 @@ async fn run() -> dtfs_proto_types::Result<()> {
     let _ = shutdown_tx.send(true);
     let _ = dtf1_handle.await;
     let _ = flush_handle.await;
+    let _ = rss_handle.await;
     match tokio::time::timeout(Duration::from_secs(25), engine.flush(0, true)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => eprintln!("dtfs-clientd final flush error: {e}"),

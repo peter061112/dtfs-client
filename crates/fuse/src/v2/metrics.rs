@@ -74,6 +74,20 @@ pub struct FuseV2Metrics {
     pub meta_cache_dir_entries: AtomicU64,
     pub parent_map_entries: AtomicU64,
     pub known_dirs_entries: AtomicU64,
+
+    // Hard resource limits, RSS governor, QoS & quota parity (v0.3.0)
+    pub rss_bytes: AtomicU64,
+    pub rss_limit_bytes: AtomicU64,
+    pub open_handles: AtomicU64,
+    pub open_dir_handles: AtomicU64,
+    pub unlinked_tmpfiles: AtomicU64,
+    pub auth_revoked: AtomicU64,
+    pub hard_reclaims_total: AtomicU64,
+    pub emfile_rejects_total: AtomicU64,
+    pub qos_throttled_ns_total: AtomicU64,
+    pub edquot_sync_barriers_total: AtomicU64,
+    pub rss_soft_events_total: AtomicU64,
+    pub rss_hard_events_total: AtomicU64,
 }
 
 impl Default for FuseV2Metrics {
@@ -135,6 +149,18 @@ impl FuseV2Metrics {
             meta_cache_dir_entries: AtomicU64::new(0),
             parent_map_entries: AtomicU64::new(0),
             known_dirs_entries: AtomicU64::new(0),
+            rss_bytes: AtomicU64::new(0),
+            rss_limit_bytes: AtomicU64::new(0),
+            open_handles: AtomicU64::new(0),
+            open_dir_handles: AtomicU64::new(0),
+            unlinked_tmpfiles: AtomicU64::new(0),
+            auth_revoked: AtomicU64::new(0),
+            hard_reclaims_total: AtomicU64::new(0),
+            emfile_rejects_total: AtomicU64::new(0),
+            qos_throttled_ns_total: AtomicU64::new(0),
+            edquot_sync_barriers_total: AtomicU64::new(0),
+            rss_soft_events_total: AtomicU64::new(0),
+            rss_hard_events_total: AtomicU64::new(0),
         }
     }
 
@@ -256,7 +282,7 @@ impl FuseV2Metrics {
             }
         }
 
-        let gauges: [(&str, &AtomicU64); 24] = [
+        let gauges: [(&str, &AtomicU64); 30] = [
             ("dtfs_fuse_kernel_minor", &self.fuse_kernel_minor),
             ("dtfs_fuse_negotiated_minor", &self.fuse_negotiated_minor),
             ("dtfs_fuse_cap_writeback", &self.fuse_cap_writeback),
@@ -296,13 +322,19 @@ impl FuseV2Metrics {
             ),
             ("dtfs_fuse_parent_map_entries", &self.parent_map_entries),
             ("dtfs_fuse_known_dirs_entries", &self.known_dirs_entries),
+            ("dtfs_fuse_rss_bytes", &self.rss_bytes),
+            ("dtfs_fuse_rss_limit_bytes", &self.rss_limit_bytes),
+            ("dtfs_fuse_open_handles", &self.open_handles),
+            ("dtfs_fuse_open_dir_handles", &self.open_dir_handles),
+            ("dtfs_fuse_unlinked_tmpfiles", &self.unlinked_tmpfiles),
+            ("dtfs_fuse_auth_revoked", &self.auth_revoked),
         ];
         for (name, atom) in gauges {
             let _ = writeln!(out, "# TYPE {} gauge", name);
             let _ = writeln!(out, "{} {}", name, atom.load(Ordering::Relaxed));
         }
 
-        let counters: [(&str, &AtomicU64); 23] = [
+        let counters: [(&str, &AtomicU64); 29] = [
             ("dtfs_fuse_passthrough_opens_total", &self.passthrough_opens),
             ("dtfs_fuse_passthrough_closes_total", &self.passthrough_closes),
             (
@@ -347,6 +379,15 @@ impl FuseV2Metrics {
             ("dtfs_fuse_claim_epoch_moves_total", &self.claim_epoch_moves),
             ("dtfs_fuse_close_retries_total", &self.close_retries_total),
             ("dtfs_fuse_close_errors_total", &self.close_errors_total),
+            ("dtfs_fuse_hard_reclaims_total", &self.hard_reclaims_total),
+            ("dtfs_fuse_emfile_rejects_total", &self.emfile_rejects_total),
+            ("dtfs_fuse_qos_throttled_ns_total", &self.qos_throttled_ns_total),
+            (
+                "dtfs_fuse_edquot_sync_barriers_total",
+                &self.edquot_sync_barriers_total,
+            ),
+            ("dtfs_fuse_rss_soft_events_total", &self.rss_soft_events_total),
+            ("dtfs_fuse_rss_hard_events_total", &self.rss_hard_events_total),
         ];
         for (name, atom) in counters {
             let _ = writeln!(out, "# TYPE {} counter", name);

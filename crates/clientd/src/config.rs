@@ -45,6 +45,24 @@ pub const DEFAULT_BOS_VIRTUAL_HOSTED_ENV: &str = "DTFS_BOS_VIRTUAL_HOSTED";
 pub const DEFAULT_BOS_ENDPOINT_ALIASES_ENV: &str = "DTFS_BOS_ENDPOINT_ALIASES";
 pub const DEFAULT_READ_PLAN_TTL_MS: u64 = 5000;
 pub const DEFAULT_BOS_TIMEOUT_SECS: u64 = 60;
+/// Hard cap on NVMe Tier-2 `stage/` spill files (default 2 GiB).
+pub const DEFAULT_MAX_SPILL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Hard cap on combined uncommitted dirty bytes (RAM + NVMe spill + inflight; default 4 GiB).
+pub const DEFAULT_MAX_DIRTY_BYTES_TOTAL: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum time a foreground writer waits for flush relief under spill/dirty/RSS backpressure (30 s).
+pub const DEFAULT_DIRTY_BACKPRESSURE_TIMEOUT_MS: u64 = 30_000;
+/// Minimum free bytes kept on the cache filesystem before CAS/spill admission (default 2 GiB).
+pub const DEFAULT_DISK_CACHE_MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum percentage of the backing cache filesystem consumed by CAS (default 50%).
+pub const DEFAULT_DISK_CACHE_MAX_PERCENT: u32 = 50;
+/// Hard cap on concurrent in-flight data payload bytes (256 MiB standalone `dtfs-clientd`).
+pub const DEFAULT_MAX_INFLIGHT_DATA_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard cap on concurrent in-flight data payload bytes (128 MiB embedded `dtfs-fuse`).
+pub const DEFAULT_EMBEDDED_MAX_INFLIGHT_DATA_BYTES: u64 = 128 * 1024 * 1024;
+/// Hard cap on concurrent DTF1 loopback TCP connections (default 256).
+pub const DEFAULT_MAX_DTF1_CONNECTIONS: usize = 256;
+/// Hard cap on concurrently executing DTF1 requests across all connections (default 512).
+pub const DEFAULT_MAX_DTF1_INFLIGHT: usize = 512;
 
 fn parse_env_bool(key: &str, default: bool) -> bool {
     match std::env::var(key) {
@@ -99,6 +117,38 @@ fn default_pack_blob_cache_max_bytes() -> usize {
 
 fn default_durable_lru_max_digests() -> usize {
     DEFAULT_DURABLE_LRU_MAX_DIGESTS
+}
+
+fn default_max_spill_bytes() -> u64 {
+    DEFAULT_MAX_SPILL_BYTES
+}
+
+fn default_max_dirty_bytes_total() -> u64 {
+    DEFAULT_MAX_DIRTY_BYTES_TOTAL
+}
+
+fn default_dirty_backpressure_timeout_ms() -> u64 {
+    DEFAULT_DIRTY_BACKPRESSURE_TIMEOUT_MS
+}
+
+fn default_disk_cache_min_free_bytes() -> u64 {
+    DEFAULT_DISK_CACHE_MIN_FREE_BYTES
+}
+
+fn default_disk_cache_max_percent() -> u32 {
+    DEFAULT_DISK_CACHE_MAX_PERCENT
+}
+
+fn default_max_inflight_data_bytes() -> u64 {
+    DEFAULT_MAX_INFLIGHT_DATA_BYTES
+}
+
+fn default_max_dtf1_connections() -> usize {
+    DEFAULT_MAX_DTF1_CONNECTIONS
+}
+
+fn default_max_dtf1_inflight() -> usize {
+    DEFAULT_MAX_DTF1_INFLIGHT
 }
 
 pub(crate) fn default_disk_cache_max_files() -> usize {
@@ -174,6 +224,48 @@ pub struct Config {
     /// Optional network write rate limit in bits/second (`None` = unlimited, `Some(0)` = paused).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_bps: Option<u64>,
+    /// Hard NVMe Tier-2 `stage/` spill cap in bytes (default 2 GiB).
+    #[serde(default = "default_max_spill_bytes")]
+    pub max_spill_bytes: u64,
+    /// Hard cap on total uncommitted dirty bytes across RAM + spill + inflight (default 4 GiB).
+    #[serde(default = "default_max_dirty_bytes_total")]
+    pub max_dirty_bytes_total: u64,
+    /// Backpressure wait timeout (ms) before failing writes with `EBUSY`/`ENOSPC` (default 30_000).
+    #[serde(default = "default_dirty_backpressure_timeout_ms")]
+    pub dirty_backpressure_timeout_ms: u64,
+    /// Minimum free bytes preserved on the cache filesystem before CAS/spill writes (default 2 GiB).
+    #[serde(default = "default_disk_cache_min_free_bytes")]
+    pub disk_cache_min_free_bytes: u64,
+    /// Maximum percentage (`1..=90`) of backing filesystem usable by CAS (default 50).
+    #[serde(default = "default_disk_cache_max_percent")]
+    pub disk_cache_max_percent: u32,
+    /// Hard cap on concurrent in-flight data payload bytes (`128 MiB` fuse / `256 MiB` clientd).
+    #[serde(default = "default_max_inflight_data_bytes")]
+    pub max_inflight_data_bytes: u64,
+    /// Hard cap on concurrent DTF1 loopback connections (default 256).
+    #[serde(default = "default_max_dtf1_connections")]
+    pub max_dtf1_connections: usize,
+    /// Hard cap on concurrent in-flight DTF1 requests across all connections (default 512).
+    #[serde(default = "default_max_dtf1_inflight")]
+    pub max_dtf1_inflight: usize,
+    /// Optional explicit process RSS ceiling in bytes (`0` = auto `min(cgroup*75%, 4 GiB/2 GiB)`).
+    #[serde(default)]
+    pub max_rss_bytes: u64,
+    /// Local QoS read IOPS ceiling (`0` = unlimited).
+    #[serde(default)]
+    pub max_read_iops: u64,
+    /// Local QoS write IOPS ceiling (`0` = unlimited).
+    #[serde(default)]
+    pub max_write_iops: u64,
+    /// Local QoS metadata IOPS ceiling (`0` = unlimited).
+    #[serde(default)]
+    pub max_meta_iops: u64,
+    /// Local QoS read bandwidth ceiling in bytes/sec (`0` = unlimited).
+    #[serde(default)]
+    pub max_read_bytes_per_sec: u64,
+    /// Local QoS write bandwidth ceiling in bytes/sec (`0` = unlimited).
+    #[serde(default)]
+    pub max_write_bytes_per_sec: u64,
 }
 
 impl Default for Config {
@@ -208,6 +300,20 @@ impl Default for Config {
             local_backend: None,
             read_bps: None,
             write_bps: None,
+            max_spill_bytes: DEFAULT_MAX_SPILL_BYTES,
+            max_dirty_bytes_total: DEFAULT_MAX_DIRTY_BYTES_TOTAL,
+            dirty_backpressure_timeout_ms: DEFAULT_DIRTY_BACKPRESSURE_TIMEOUT_MS,
+            disk_cache_min_free_bytes: DEFAULT_DISK_CACHE_MIN_FREE_BYTES,
+            disk_cache_max_percent: DEFAULT_DISK_CACHE_MAX_PERCENT,
+            max_inflight_data_bytes: DEFAULT_MAX_INFLIGHT_DATA_BYTES,
+            max_dtf1_connections: DEFAULT_MAX_DTF1_CONNECTIONS,
+            max_dtf1_inflight: DEFAULT_MAX_DTF1_INFLIGHT,
+            max_rss_bytes: 0,
+            max_read_iops: 0,
+            max_write_iops: 0,
+            max_meta_iops: 0,
+            max_read_bytes_per_sec: 0,
+            max_write_bytes_per_sec: 0,
         }
     }
 }
@@ -256,6 +362,20 @@ impl Config {
             local_backend: None,
             read_bps: None,
             write_bps: None,
+            max_spill_bytes: DEFAULT_MAX_SPILL_BYTES,
+            max_dirty_bytes_total: DEFAULT_MAX_DIRTY_BYTES_TOTAL,
+            dirty_backpressure_timeout_ms: DEFAULT_DIRTY_BACKPRESSURE_TIMEOUT_MS,
+            disk_cache_min_free_bytes: DEFAULT_DISK_CACHE_MIN_FREE_BYTES,
+            disk_cache_max_percent: DEFAULT_DISK_CACHE_MAX_PERCENT,
+            max_inflight_data_bytes: DEFAULT_EMBEDDED_MAX_INFLIGHT_DATA_BYTES,
+            max_dtf1_connections: DEFAULT_MAX_DTF1_CONNECTIONS,
+            max_dtf1_inflight: DEFAULT_MAX_DTF1_INFLIGHT,
+            max_rss_bytes: 0,
+            max_read_iops: 0,
+            max_write_iops: 0,
+            max_meta_iops: 0,
+            max_read_bytes_per_sec: 0,
+            max_write_bytes_per_sec: 0,
         }
     }
 
@@ -278,6 +398,7 @@ impl Config {
         self.pack_buf_pool_max_bytes = DEFAULT_EMBEDDED_PACK_BUF_POOL_MAX_BYTES;
         self.pack_blob_cache_max_bytes = DEFAULT_EMBEDDED_PACK_BLOB_CACHE_MAX_BYTES;
         self.durable_lru_max_digests = DEFAULT_EMBEDDED_DURABLE_LRU_MAX_DIGESTS;
+        self.max_inflight_data_bytes = DEFAULT_EMBEDDED_MAX_INFLIGHT_DATA_BYTES;
         self
     }
 
@@ -349,16 +470,38 @@ impl Config {
         if self.disk_cache_max_files == 0 {
             self.disk_cache_max_files = default_disk_cache_max_files();
         }
+        if self.dirty_backpressure_timeout_ms == 0 {
+            self.dirty_backpressure_timeout_ms = DEFAULT_DIRTY_BACKPRESSURE_TIMEOUT_MS;
+        }
+        if self.disk_cache_max_percent == 0 {
+            self.disk_cache_max_percent = DEFAULT_DISK_CACHE_MAX_PERCENT;
+        }
+        self.disk_cache_max_percent = self.disk_cache_max_percent.clamp(1, 95);
+        if self.max_inflight_data_bytes == 0 {
+            self.max_inflight_data_bytes = DEFAULT_MAX_INFLIGHT_DATA_BYTES;
+        }
+        if self.max_dtf1_connections == 0 {
+            self.max_dtf1_connections = DEFAULT_MAX_DTF1_CONNECTIONS;
+        }
+        if self.max_dtf1_inflight == 0 {
+            self.max_dtf1_inflight = DEFAULT_MAX_DTF1_INFLIGHT;
+        }
         Ok(())
     }
 
     /// Resolve Bearer token from inline config override or `token_file`.
+    /// When neither inline `token` nor `token_file` is configured (embedded
+    /// anonymous mount via `--auth anonymous`), returns an empty string so
+    /// requests omit the `Authorization` header and authenticate anonymously.
     pub fn resolve_token(&self) -> Result<String> {
         if let Some(tok) = &self.token {
             let trimmed = tok.trim();
             if !trimmed.is_empty() && trimmed.len() <= 4096 {
                 return Ok(trimmed.to_owned());
             }
+        }
+        if self.token_file.trim().is_empty() {
+            return Ok(String::new());
         }
         let raw = std::fs::read_to_string(&self.token_file).map_err(|e| {
             Error::new(

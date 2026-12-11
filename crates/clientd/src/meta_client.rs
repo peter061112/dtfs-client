@@ -507,10 +507,66 @@ impl ReadPlanCache {
     }
 }
 
+/// In-process Direct-BOS metadata authority trait for `MetaTransport::LocalFfi`.
+///
+/// Implemented by embedded `dtfs-fuse` bridges over `dtfs_client::LocalServerFfi`
+/// or standalone C-ABI wrappers so `dtfs-clientd` talks to `libdtfs_local_server.so`
+/// with zero TCP/HTTP framing while reusing `ReadPlanCache`, `BosPool`, and NVMe CAS.
+pub trait LocalDirectAuthority: Send + Sync {
+    fn get_layout(&self) -> Result<DirectStorageLayout>;
+    fn check_digests(&self, req: &DirectCheckDigestsRequest) -> Result<DirectCheckDigestsReply>;
+    fn read_plan_batch(&self, req: &DirectReadPlanBatchRequest) -> Result<DirectReadPlanBatchReply>;
+    fn commit_batch(&self, req: &DirectCommitBatchRequest) -> Result<DirectCommitBatchReply>;
+    fn upload_lease(&self, req: &DirectUploadLeaseRequest) -> Result<DirectUploadLeaseReply>;
+}
+
+/// Zero-copy in-process local-server handle carried inside [`MetaTransport::LocalFfi`].
+pub struct LocalServerFfi {
+    authority: Arc<dyn LocalDirectAuthority>,
+}
+
+impl LocalServerFfi {
+    pub fn new(authority: Arc<dyn LocalDirectAuthority>) -> Self {
+        Self { authority }
+    }
+
+    pub fn get_layout(&self) -> Result<DirectStorageLayout> {
+        self.authority.get_layout()
+    }
+
+    pub fn check_digests(&self, req: &DirectCheckDigestsRequest) -> Result<DirectCheckDigestsReply> {
+        self.authority.check_digests(req)
+    }
+
+    pub fn read_plan_batch(
+        &self,
+        req: &DirectReadPlanBatchRequest,
+    ) -> Result<DirectReadPlanBatchReply> {
+        self.authority.read_plan_batch(req)
+    }
+
+    pub fn commit_batch(&self, req: &DirectCommitBatchRequest) -> Result<DirectCommitBatchReply> {
+        self.authority.commit_batch(req)
+    }
+
+    pub fn upload_lease(&self, req: &DirectUploadLeaseRequest) -> Result<DirectUploadLeaseReply> {
+        self.authority.upload_lease(req)
+    }
+}
+
+/// Active metadata transport for [`MetaClient`]: pooled HTTP keep-alive or
+/// zero-copy in-process `libdtfs_local_server.so` FFI.
+pub enum MetaTransport {
+    Http {
+        http: reqwest::Client,
+        base_url: RwLock<String>,
+        auth_header: String,
+    },
+    LocalFfi(Arc<LocalServerFfi>),
+}
+
 pub struct MetaClient {
-    http: reqwest::Client,
-    base_url: RwLock<String>,
-    auth_header: String,
+    transport: MetaTransport,
     mount_id: AtomicU64,
     coherence_epoch: AtomicU64,
     read_plan_cache: Mutex<ReadPlanCache>,
@@ -538,9 +594,15 @@ impl MetaClient {
             .map_err(|e| Error::new(libc::EIO, format!("meta reqwest client init: {e}")))?;
 
         Ok(Self {
-            http,
-            base_url: RwLock::new(server_http.trim_end_matches('/').to_owned()),
-            auth_header: format!("Bearer {token}"),
+            transport: MetaTransport::Http {
+                http,
+                base_url: RwLock::new(server_http.trim_end_matches('/').to_owned()),
+                auth_header: if token.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("Bearer {token}")
+                },
+            },
             mount_id: AtomicU64::new(0),
             coherence_epoch: AtomicU64::new(0),
             read_plan_cache: Mutex::new(ReadPlanCache::new(Duration::from_millis(
@@ -552,19 +614,55 @@ impl MetaClient {
         })
     }
 
-    /// Dynamically switch the target direct HTTP base URL (e.g. when FUSE v2 discovers
-    /// the dedicated async `coherence_listen` endpoint).
-    pub fn set_direct_base_url(&self, base_url: String) {
-        let normalized = base_url.trim_end_matches('/').to_owned();
-        *self.base_url.write().unwrap_or_else(|e| e.into_inner()) = normalized;
+    /// Construct a zero-socket in-process `MetaClient` backed by `MetaTransport::LocalFfi`.
+    pub fn new_local_ffi(
+        ffi: Arc<LocalServerFfi>,
+        read_plan_ttl_ms: u64,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self {
+            transport: MetaTransport::LocalFfi(ffi),
+            mount_id: AtomicU64::new(0),
+            coherence_epoch: AtomicU64::new(0),
+            read_plan_cache: Mutex::new(ReadPlanCache::new(Duration::from_millis(
+                read_plan_ttl_ms,
+            ))),
+            read_plan_batcher: ReadPlanBatcher::new(),
+            cached_inodes_count: AtomicUsize::new(0),
+            metrics,
+        }
     }
 
-    /// Current normalized direct HTTP base URL.
+    /// Returns `true` when operating in zero-copy in-process `LocalFfi` mode.
+    pub fn is_local_ffi(&self) -> bool {
+        matches!(self.transport, MetaTransport::LocalFfi(_))
+    }
+
+    /// Returns the active [`MetaTransport`].
+    pub fn transport(&self) -> &MetaTransport {
+        &self.transport
+    }
+
+    /// Dynamically switch the target direct HTTP base URL (e.g. when FUSE v2 discovers
+    /// the dedicated async `coherence_listen` endpoint). No-op in `LocalFfi` mode.
+    pub fn set_direct_base_url(&self, base_url: String) {
+        if let MetaTransport::Http {
+            base_url: slot, ..
+        } = &self.transport
+        {
+            let normalized = base_url.trim_end_matches('/').to_owned();
+            *slot.write().unwrap_or_else(|e| e.into_inner()) = normalized;
+        }
+    }
+
+    /// Current normalized direct HTTP base URL (empty in `LocalFfi` mode).
     pub fn direct_base_url(&self) -> String {
-        self.base_url
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        match &self.transport {
+            MetaTransport::Http { base_url, .. } => {
+                base_url.read().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+            MetaTransport::LocalFfi(_) => "local-ffi://in-process".to_owned(),
+        }
     }
 
     /// Attach `X-DTFS-Mount: <mount_id>` to direct HTTP requests (`read-plan-batch`,
@@ -590,17 +688,25 @@ impl MetaClient {
     }
 
     pub async fn get_layout(&self) -> Result<DirectStorageLayout> {
+        if let MetaTransport::LocalFfi(ffi) = &self.transport {
+            return ffi.get_layout();
+        }
+        let (http, auth_header) = match &self.transport {
+            MetaTransport::Http {
+                http, auth_header, ..
+            } => (http, auth_header),
+            MetaTransport::LocalFfi(_) => unreachable!(),
+        };
         let url = format!("{}{}", self.direct_base_url(), DIRECT_LAYOUT_PATH);
         let max_attempts = META_MAX_RETRIES + 1;
         let mut attempt = 0usize;
         loop {
             attempt += 1;
-            let res = self
-                .http
-                .get(&url)
-                .header("authorization", &self.auth_header)
-                .send()
-                .await;
+            let mut req_builder = http.get(&url);
+            if !auth_header.is_empty() {
+                req_builder = req_builder.header("authorization", auth_header);
+            }
+            let res = req_builder.send().await;
             match res {
                 Ok(resp) => {
                     let status = resp.status();
@@ -656,9 +762,13 @@ impl MetaClient {
             let req = DirectCheckDigestsRequest {
                 digests: chunk.to_vec(),
             };
-            let reply: DirectCheckDigestsReply = self
-                .post_json_retryable(DIRECT_CHECK_DIGESTS_PATH, &req, true)
-                .await?;
+            let reply: DirectCheckDigestsReply = match &self.transport {
+                MetaTransport::LocalFfi(ffi) => ffi.check_digests(&req)?,
+                MetaTransport::Http { .. } => {
+                    self.post_json_retryable(DIRECT_CHECK_DIGESTS_PATH, &req, true)
+                        .await?
+                }
+            };
             durable.extend(reply.durable);
         }
         Ok(durable)
@@ -677,8 +787,13 @@ impl MetaClient {
             ttl_secs,
             release: false,
         };
-        self.post_json_retryable(DIRECT_UPLOAD_LEASE_PATH, &req, true)
-            .await
+        match &self.transport {
+            MetaTransport::LocalFfi(ffi) => ffi.upload_lease(&req),
+            MetaTransport::Http { .. } => {
+                self.post_json_retryable(DIRECT_UPLOAD_LEASE_PATH, &req, true)
+                    .await
+            }
+        }
     }
 
     /// Renew an existing `UploadLease` (or re-pin its keys idempotently if the server restarted).
@@ -696,8 +811,13 @@ impl MetaClient {
             ttl_secs,
             release: false,
         };
-        self.post_json_retryable(DIRECT_UPLOAD_LEASE_PATH, &req, true)
-            .await
+        match &self.transport {
+            MetaTransport::LocalFfi(ffi) => ffi.upload_lease(&req),
+            MetaTransport::Http { .. } => {
+                self.post_json_retryable(DIRECT_UPLOAD_LEASE_PATH, &req, true)
+                    .await
+            }
+        }
     }
 
     pub async fn release_upload_lease(&self, mount_id: u64, lease_id: String) -> Result<()> {
@@ -708,9 +828,13 @@ impl MetaClient {
             ttl_secs: 30,
             release: true,
         };
-        let _: DirectUploadLeaseReply = self
-            .post_json_retryable(DIRECT_UPLOAD_LEASE_PATH, &req, true)
-            .await?;
+        let _: DirectUploadLeaseReply = match &self.transport {
+            MetaTransport::LocalFfi(ffi) => ffi.upload_lease(&req)?,
+            MetaTransport::Http { .. } => {
+                self.post_json_retryable(DIRECT_UPLOAD_LEASE_PATH, &req, true)
+                    .await?
+            }
+        };
         Ok(())
     }
 
@@ -718,9 +842,13 @@ impl MetaClient {
         &self,
         req: &DirectCommitBatchRequest,
     ) -> Result<DirectCommitBatchReply> {
-        let reply: DirectCommitBatchReply = self
-            .post_json_retryable(DIRECT_COMMIT_BATCH_PATH, req, false)
-            .await?;
+        let reply: DirectCommitBatchReply = match &self.transport {
+            MetaTransport::LocalFfi(ffi) => ffi.commit_batch(req)?,
+            MetaTransport::Http { .. } => {
+                self.post_json_retryable(DIRECT_COMMIT_BATCH_PATH, req, false)
+                    .await?
+            }
+        };
         self.metrics
             .commit_batches_total
             .fetch_add(1, Ordering::Relaxed);
@@ -798,7 +926,23 @@ impl MetaClient {
                 .collect();
 
             let chunk_replies: Vec<(usize, usize, DirectReadPlanBatchReply)> =
-                if chunk_ranges.len() == 1 && misses.len() < READ_PLAN_BATCHER_MAX_ITEMS {
+                if let MetaTransport::LocalFfi(ffi) = &self.transport {
+                    let mut out = Vec::with_capacity(chunk_ranges.len());
+                    for (start, end) in chunk_ranges {
+                        let req = DirectReadPlanBatchRequest {
+                            reads: misses[start..end]
+                                .iter()
+                                .map(|(_, it, _, _)| it.clone())
+                                .collect(),
+                        };
+                        self.metrics
+                            .read_plan_rpc_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let reply = ffi.read_plan_batch(&req)?;
+                        out.push((start, end, reply));
+                    }
+                    out
+                } else if chunk_ranges.len() == 1 && misses.len() < READ_PLAN_BATCHER_MAX_ITEMS {
                     let (start, end) = chunk_ranges[0];
                     let items_req: Vec<DirectReadPlanItem> = misses[start..end]
                         .iter()
@@ -823,6 +967,12 @@ impl MetaClient {
                     vec![(start, end, reply)]
                 } else {
                     const MAX_CONCURRENT_PLAN_RPCS: usize = 4;
+                    let (http_client, auth_header_str) = match &self.transport {
+                        MetaTransport::Http {
+                            http, auth_header, ..
+                        } => (http, auth_header),
+                        MetaTransport::LocalFfi(_) => unreachable!(),
+                    };
                     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PLAN_RPCS));
                     let mut set = tokio::task::JoinSet::new();
                     let url = format!("{}{}", self.direct_base_url(), DIRECT_READ_PLAN_BATCH_PATH);
@@ -842,9 +992,9 @@ impl MetaClient {
                             .acquire_owned()
                             .await
                             .map_err(|_| Error::new(libc::EIO, "read-plan semaphore closed"))?;
-                        let http = self.http.clone();
+                        let http = http_client.clone();
                         let url_c = url.clone();
-                        let auth_c = self.auth_header.clone();
+                        let auth_c = auth_header_str.clone();
                         set.spawn(async move {
                             let _permit = permit;
                             let reply: DirectReadPlanBatchReply = post_json_http(
@@ -1239,6 +1389,17 @@ impl MetaClient {
         body: &Req,
         retry_transport: bool,
     ) -> Result<Resp> {
+        let (http, auth_header) = match &self.transport {
+            MetaTransport::Http {
+                http, auth_header, ..
+            } => (http, auth_header),
+            MetaTransport::LocalFfi(_) => {
+                return Err(Error::new(
+                    libc::ENOSYS,
+                    "post_json_retryable called on LocalFfi transport",
+                ))
+            }
+        };
         let url = format!("{}{}", self.direct_base_url(), path);
         let mid = self.mount_id.load(Ordering::Acquire);
         let coherence_epoch = if path == DIRECT_COMMIT_BATCH_PATH {
@@ -1247,9 +1408,9 @@ impl MetaClient {
             0
         };
         post_json_http(
-            &self.http,
+            http,
             &url,
-            &self.auth_header,
+            auth_header,
             mid,
             coherence_epoch,
             path,
@@ -1275,7 +1436,10 @@ async fn post_json_http<Req: Serialize, Resp: DeserializeOwned>(
     let mut attempt = 0usize;
     loop {
         attempt += 1;
-        let mut req_builder = http.post(url).header("authorization", auth_header);
+        let mut req_builder = http.post(url);
+        if !auth_header.is_empty() {
+            req_builder = req_builder.header("authorization", auth_header);
+        }
         if mount_id != 0 {
             req_builder = req_builder.header("x-dtfs-mount", mount_id.to_string());
         }
@@ -2128,5 +2292,126 @@ mod tests {
 
         srv1.abort();
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn meta_client_local_ffi_transport_dispatches_zero_socket_and_caches_read_plans() {
+        struct MockAuthority {
+            plan_calls: AtomicU64,
+        }
+        impl LocalDirectAuthority for MockAuthority {
+            fn get_layout(&self) -> Result<DirectStorageLayout> {
+                Ok(DirectStorageLayout {
+                    layout_epoch: 12,
+                    chunk_bytes: CHUNK,
+                    max_pack_bytes: 16 * CHUNK,
+                    gc_grace_seconds: 900,
+                    metadata_only: true,
+                    targets: Vec::new(),
+                    local_backend: Some("/tmp/local-direct".to_owned()),
+                    policy: None,
+                    quota_headroom: None,
+                })
+            }
+            fn check_digests(
+                &self,
+                req: &DirectCheckDigestsRequest,
+            ) -> Result<DirectCheckDigestsReply> {
+                Ok(DirectCheckDigestsReply {
+                    durable: req.digests.clone(),
+                })
+            }
+            fn read_plan_batch(
+                &self,
+                req: &DirectReadPlanBatchRequest,
+            ) -> Result<DirectReadPlanBatchReply> {
+                self.plan_calls.fetch_add(1, Ordering::Relaxed);
+                let plans = req
+                    .reads
+                    .iter()
+                    .map(|r| DirectReadPlan {
+                        ino: r.ino,
+                        errno: 0,
+                        file_size: 4096,
+                        generation: 3,
+                        read_size: r.size.min(4096),
+                        extents: Vec::new(),
+                    })
+                    .collect();
+                Ok(DirectReadPlanBatchReply { plans })
+            }
+            fn commit_batch(
+                &self,
+                req: &DirectCommitBatchRequest,
+            ) -> Result<DirectCommitBatchReply> {
+                Ok(DirectCommitBatchReply {
+                    packs_registered: req.packs.len(),
+                    durable_marked: req.standalone_digests.len(),
+                    committed: req.writes.len(),
+                    failed: 0,
+                    results: Vec::new(),
+                })
+            }
+            fn upload_lease(
+                &self,
+                req: &DirectUploadLeaseRequest,
+            ) -> Result<DirectUploadLeaseReply> {
+                Ok(DirectUploadLeaseReply {
+                    lease_id: req.lease_id.clone().unwrap_or_else(|| "local-lease".into()),
+                    expires_at_ns: 1_000_000,
+                    pinned_keys: req.keys.len(),
+                })
+            }
+        }
+
+        let auth = Arc::new(MockAuthority {
+            plan_calls: AtomicU64::new(0),
+        });
+        let ffi = Arc::new(LocalServerFfi::new(Arc::clone(&auth) as Arc<dyn LocalDirectAuthority>));
+        let metrics = Arc::new(Metrics::default());
+        let mc = MetaClient::new_local_ffi(ffi, 5_000, Arc::clone(&metrics));
+        assert!(mc.is_local_ffi());
+
+        let layout = mc.get_layout().await.unwrap();
+        assert_eq!(layout.layout_epoch, 12);
+
+        let dur = mc.check_digests(vec!["a".repeat(64)]).await.unwrap();
+        assert_eq!(dur, vec!["a".repeat(64)]);
+
+        let lease = mc
+            .acquire_upload_lease(1, vec!["chunks/aaa".into()], 60)
+            .await
+            .unwrap();
+        assert_eq!(lease.lease_id, "local-lease");
+        assert_eq!(lease.pinned_keys, 1);
+
+        let plans1 = mc
+            .get_read_plan_batch(
+                vec![DirectReadPlanItem {
+                    ino: 55,
+                    offset: 0,
+                    size: 4096,
+                }],
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plans1[0].generation, 3);
+        assert_eq!(auth.plan_calls.load(Ordering::Relaxed), 1);
+
+        // Second identical read hits ReadPlanCache with zero FFI call.
+        let plans2 = mc
+            .get_read_plan_batch(
+                vec![DirectReadPlanItem {
+                    ino: 55,
+                    offset: 0,
+                    size: 4096,
+                }],
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plans2[0].generation, 3);
+        assert_eq!(auth.plan_calls.load(Ordering::Relaxed), 1);
     }
 }

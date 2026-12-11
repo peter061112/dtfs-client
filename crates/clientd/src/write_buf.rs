@@ -8,13 +8,15 @@ use crate::{
     config::Config,
     meta_client::MetaClient,
     metrics::Metrics,
+    qos::{ClientQosController, LocalQosLimits},
+    rss_governor::{RssGovernorHooks, RssPressureLevel},
 };
 use dtfs_proto_types::{
     constants::CHUNK,
     direct::{
         DirectCommitBatchReply, DirectCommitBatchRequest, DirectMtimeMode, DirectObjectLoc,
         DirectPackCommit, DirectPackMember, DirectReadExtent, DirectReadPlan, DirectReadPlanItem,
-        DirectWriteCommit, DIRECT_MAX_COMMIT_PACKS, DIRECT_MAX_COMMIT_WRITES,
+        DirectWriteCommit, EffectiveMountPolicy, DIRECT_MAX_COMMIT_PACKS, DIRECT_MAX_COMMIT_WRITES,
         DIRECT_MAX_LEASE_KEYS, DIRECT_MAX_PACK_BYTES,
     },
     Error, Result,
@@ -246,15 +248,155 @@ impl DirtySpans {
 /// Shared via `Arc<SpillFile>` across `ChunkStorage::Spilled`, `FlushingBatch`,
 /// and concurrent `InodeOverlaySnapshot` readers so a spill file is NEVER unlinked
 /// while any reader or reloader holds a reference, and unlinks automatically once
-/// the last `Arc<SpillFile>` drops.
+/// the last `Arc<SpillFile>` drops while decrementing `spill_used_bytes`.
 #[derive(Debug)]
 pub(crate) struct SpillFile {
     pub(crate) path: PathBuf,
+    reserved_bytes: u64,
+    spill_used_bytes: Option<Arc<AtomicU64>>,
+    metrics: Option<Arc<Metrics>>,
+    spill_done: Option<Arc<Notify>>,
+}
+
+impl SpillFile {
+    fn tracked(
+        path: PathBuf,
+        reserved_bytes: u64,
+        spill_used_bytes: Arc<AtomicU64>,
+        metrics: Arc<Metrics>,
+        spill_done: Arc<Notify>,
+    ) -> Self {
+        Self {
+            path,
+            reserved_bytes,
+            spill_used_bytes: Some(spill_used_bytes),
+            metrics: Some(metrics),
+            spill_done: Some(spill_done),
+        }
+    }
+
+    #[cfg(test)]
+    fn untracked(path: PathBuf) -> Self {
+        Self {
+            path,
+            reserved_bytes: 0,
+            spill_used_bytes: None,
+            metrics: None,
+            spill_done: None,
+        }
+    }
 }
 
 impl Drop for SpillFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        if self.reserved_bytes > 0 {
+            if let Some(counter) = &self.spill_used_bytes {
+                let prev = counter.fetch_sub(self.reserved_bytes, Ordering::AcqRel);
+                let rem = prev.saturating_sub(self.reserved_bytes);
+                if let Some(m) = &self.metrics {
+                    m.spill_used_bytes.store(rem, Ordering::Relaxed);
+                }
+            }
+            if let Some(notify) = &self.spill_done {
+                notify.notify_waiters();
+            }
+        }
+    }
+}
+
+/// Lock-free atomic budget capping total concurrent in-flight data-plane payload bytes
+/// (`max_inflight_data_bytes`).
+struct InflightDataBudget {
+    used: AtomicU64,
+    limit: u64,
+    notify: Notify,
+    metrics: Arc<Metrics>,
+}
+
+struct InflightDataPermit {
+    budget: Arc<InflightDataBudget>,
+    bytes: u64,
+}
+
+impl Drop for InflightDataPermit {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let prev = self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+            let rem = prev.saturating_sub(self.bytes);
+            self.budget
+                .metrics
+                .inflight_data_bytes
+                .store(rem, Ordering::Relaxed);
+            self.budget.notify.notify_waiters();
+        }
+    }
+}
+
+impl InflightDataBudget {
+    fn new(limit: u64, metrics: Arc<Metrics>) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicU64::new(0),
+            limit,
+            notify: Notify::new(),
+            metrics,
+        })
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        bytes: u64,
+        timeout: Duration,
+    ) -> Result<InflightDataPermit> {
+        if self.limit == 0 || bytes == 0 {
+            return Ok(InflightDataPermit {
+                budget: Arc::clone(self),
+                bytes: 0,
+            });
+        }
+        let charge = bytes.min(self.limit);
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let mut cur = self.used.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_add(charge);
+                if next > self.limit {
+                    break;
+                }
+                match self
+                    .used
+                    .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => {
+                        self.metrics
+                            .inflight_data_bytes
+                            .store(next, Ordering::Relaxed);
+                        return Ok(InflightDataPermit {
+                            budget: Arc::clone(self),
+                            bytes: charge,
+                        });
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() || tokio::time::timeout(rem, notified).await.is_err() {
+                self.metrics
+                    .dirty_backpressure_timeouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(Error::new(
+                    libc::EAGAIN,
+                    "max_inflight_data_bytes backpressure timeout",
+                ));
+            }
+        }
+    }
+
+    fn used_bytes(&self) -> u64 {
+        self.used.load(Ordering::Acquire)
     }
 }
 
@@ -363,6 +505,15 @@ impl FrozenSpans {
             spans.insert(start, (**data).clone());
         }
         DirtySpans { spans }
+    }
+
+    fn serialized_len(&self) -> u64 {
+        4u64.saturating_add(
+            self.spans
+                .values()
+                .map(|v| 8u64.saturating_add(v.len() as u64))
+                .sum::<u64>(),
+        )
     }
 
     fn serialize(&self) -> Vec<u8> {
@@ -579,6 +730,7 @@ struct SpillJob {
     spill_id: u64,
     path: PathBuf,
     ram_bytes: u64,
+    reserved_disk_bytes: u64,
     spans: Arc<FrozenSpans>,
 }
 
@@ -2414,7 +2566,12 @@ pub struct DataEngine {
     claim_epoch_provider: Mutex<Option<ClaimEpochProvider>>,
     spill_sem: Arc<Semaphore>,
     in_flight_spills: Arc<AtomicU64>,
+    spill_used_bytes: Arc<AtomicU64>,
     spill_done: Arc<Notify>,
+    inflight_data_budget: Arc<InflightDataBudget>,
+    qos: Arc<ClientQosController>,
+    rss_hard_backpressure: AtomicBool,
+    rss_notify: Arc<Notify>,
     seq_tracker: Mutex<SeqReadTracker>,
     prefetch_sem: Arc<Semaphore>,
     prefetch_inflight: Arc<Mutex<HashSet<(u64, u64)>>>,
@@ -2500,7 +2657,17 @@ impl DataEngine {
         );
         cache.set_durable_lru_max_digests(cfg.durable_lru_max_digests);
         cache.set_disk_max_files(cfg.disk_cache_max_files);
+        cache.set_disk_space_floor(cfg.disk_cache_min_free_bytes, cfg.disk_cache_max_percent);
         let max_pending_enoent_bytes = compute_max_pending_enoent_bytes(cfg.ram_write_bytes);
+        let qos = Arc::new(ClientQosController::new(LocalQosLimits {
+            read_iops: cfg.max_read_iops,
+            write_iops: cfg.max_write_iops,
+            meta_iops: cfg.max_meta_iops,
+            read_bps: cfg.max_read_bytes_per_sec,
+            write_bps: cfg.max_write_bytes_per_sec,
+        }));
+        let inflight_data_budget =
+            InflightDataBudget::new(cfg.max_inflight_data_bytes, Arc::clone(&metrics));
 
         metrics
             .ram_read_limit_bytes
@@ -2511,6 +2678,12 @@ impl DataEngine {
         metrics
             .disk_cache_limit_bytes
             .store(cfg.disk_cache_bytes, Ordering::Relaxed);
+        metrics
+            .max_spill_limit_bytes
+            .store(cfg.max_spill_bytes, Ordering::Relaxed);
+        metrics
+            .max_dirty_limit_bytes
+            .store(cfg.max_dirty_bytes_total, Ordering::Relaxed);
         metrics
             .bos_pool_idle_limit
             .store(cfg.bos_pool_idle_per_host as u64, Ordering::Relaxed);
@@ -2544,7 +2717,12 @@ impl DataEngine {
             claim_epoch_provider: Mutex::new(None),
             spill_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SPILL_JOBS)),
             in_flight_spills: Arc::new(AtomicU64::new(0)),
+            spill_used_bytes: Arc::new(AtomicU64::new(0)),
             spill_done: Arc::new(Notify::new()),
+            inflight_data_budget,
+            qos,
+            rss_hard_backpressure: AtomicBool::new(false),
+            rss_notify: Arc::new(Notify::new()),
             seq_tracker: Mutex::new(SeqReadTracker::new()),
             prefetch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PREFETCH_JOBS)),
             prefetch_inflight: Arc::new(Mutex::new(HashSet::new())),
@@ -2679,6 +2857,112 @@ impl DataEngine {
 
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
+    }
+
+    pub fn config(&self) -> &Arc<Config> {
+        &self.cfg
+    }
+
+    pub fn qos(&self) -> &Arc<ClientQosController> {
+        &self.qos
+    }
+
+    /// Hot-reload effective mount QoS policy pushed by `dtfs-server`.
+    pub fn apply_effective_policy(&self, policy: &EffectiveMountPolicy) {
+        self.qos.apply_policy(policy);
+    }
+
+    /// Currently reserved/occupied Tier-2 NVMe spill bytes.
+    pub fn spill_used_bytes(&self) -> u64 {
+        self.spill_used_bytes.load(Ordering::Acquire)
+    }
+
+    /// Currently occupied in-flight data-plane payload bytes.
+    pub fn inflight_data_bytes(&self) -> u64 {
+        self.inflight_data_budget.used_bytes()
+    }
+
+    pub fn is_rss_hard_backpressure(&self) -> bool {
+        self.rss_hard_backpressure.load(Ordering::Acquire)
+    }
+
+    /// RSS Soft pressure (>= 80%): halve read/pack RAM caches, trim pack buffer pool,
+    /// and wake background dirty flush.
+    pub fn apply_rss_pressure_soft(&self, first_entry: bool) {
+        self.cache.halve_ram_cache();
+        self.bos.halve_pack_cache();
+        self.trim_buf_pool();
+        self.flush_trigger.notify_one();
+        if first_entry {
+            self.metrics
+                .rss_soft_events_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// RSS Hard pressure (>= 92%): drop all clean read/plan/pack caches and assert
+    /// hard write backpressure until RSS drops below 88%.
+    pub fn apply_rss_pressure_hard(&self, first_entry: bool) {
+        self.rss_hard_backpressure.store(true, Ordering::Release);
+        self.cache.drop_ram_cache_only();
+        self.bos.clear_pack_cache();
+        self.meta.invalidate_read_plan(0);
+        self.trim_buf_pool();
+        self.flush_trigger.notify_one();
+        if first_entry {
+            self.metrics
+                .rss_hard_events_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Release RSS Hard write backpressure (Hard -> Soft transition < 88%).
+    pub fn release_rss_hard_backpressure(&self) {
+        self.rss_hard_backpressure.store(false, Ordering::Release);
+        self.rss_notify.notify_waiters();
+    }
+
+    /// Recover to normal RSS state (< 72%): release backpressure and restore RAM cache ceilings.
+    pub fn recover_rss_normal(&self) {
+        self.rss_hard_backpressure.store(false, Ordering::Release);
+        self.cache.restore_ram_cache_limit();
+        self.bos.restore_pack_cache_limit();
+        self.rss_notify.notify_waiters();
+    }
+
+    fn try_reserve_spill_bytes(&self, bytes: u64) -> bool {
+        let limit = self.cfg.max_spill_bytes;
+        if limit == 0 {
+            return false;
+        }
+        let mut cur = self.spill_used_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(bytes);
+            if next > limit {
+                return false;
+            }
+            match self.spill_used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.metrics.spill_used_bytes.store(next, Ordering::Relaxed);
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release_spill_bytes(&self, bytes: u64) {
+        if bytes > 0 {
+            let prev = self.spill_used_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            let rem = prev.saturating_sub(bytes);
+            self.metrics.spill_used_bytes.store(rem, Ordering::Relaxed);
+            self.spill_done.notify_waiters();
+        }
     }
 
     pub fn flush_trigger(&self) -> Arc<Notify> {
@@ -3000,8 +3284,20 @@ impl DataEngine {
         if offset.checked_add(data.len() as u64).is_none() {
             return Some(Err(Error::new(libc::EFBIG, "write offset overflow")));
         }
+        if self.rss_hard_backpressure.load(Ordering::Acquire)
+            || self.qos.has_write_limits()
+            || self.cfg.max_inflight_data_bytes > 0
+                && self
+                    .inflight_data_budget
+                    .used_bytes()
+                    .saturating_add(data.len() as u64)
+                    > self.cfg.max_inflight_data_bytes
+        {
+            return None;
+        }
 
         let has_cached_plan = self.meta.is_read_plan_cached(ino);
+        let stage_has_space = true;
         let mut preloaded: HashMap<(u64, PathBuf), DirtySpans> = HashMap::new();
         let (dropped_files, spill_jobs, should_notify) = match self.try_apply_write_locked(
             ino,
@@ -3012,6 +3308,7 @@ impl DataEngine {
             mount_id,
             false,
             has_cached_plan,
+            stage_has_space,
             true,
             &mut preloaded,
         ) {
@@ -3054,6 +3351,7 @@ impl DataEngine {
             .ok_or_else(|| Error::new(libc::EFBIG, "write offset overflow"))?;
 
         let has_cached_plan = self.meta.is_read_plan_cached(ino);
+        let stage_has_space = self.cache.has_stage_free_floor(data.len() as u64);
         let mut preloaded: HashMap<(u64, PathBuf), DirtySpans> = HashMap::new();
         let (dropped_files, spill_jobs, should_notify) = loop {
             match self.try_apply_write_locked(
@@ -3065,6 +3363,7 @@ impl DataEngine {
                 mount_id,
                 false,
                 has_cached_plan,
+                stage_has_space,
                 false,
                 &mut preloaded,
             ) {
@@ -3124,6 +3423,109 @@ impl DataEngine {
         let _end_off = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| Error::new(libc::EFBIG, "write offset overflow"))?;
+
+        // Lock-free 5-dimensional QoS pacing (`write_iops` + `write_bps`).
+        if self.qos.has_write_limits() {
+            let waited_ns = self.qos.charge_write(data.len() as u64).await?;
+            if waited_ns > 0 {
+                self.metrics
+                    .qos_throttled_ns_total
+                    .fetch_add(waited_ns, Ordering::Relaxed);
+            }
+        }
+
+        let bp_timeout = Duration::from_millis(self.cfg.dirty_backpressure_timeout_ms.max(1));
+        let _inflight_permit = self
+            .inflight_data_budget
+            .acquire(data.len() as u64, bp_timeout)
+            .await?;
+
+        // Hard RSS / max_dirty_bytes_total / max_spill_bytes / disk-free-floor backpressure
+        // gate with bounded `dirty_backpressure_timeout_ms` deadline.
+        let hard_deadline = Instant::now() + bp_timeout;
+        let mut stage_has_space = self.cache.has_stage_free_floor(data.len() as u64);
+        loop {
+            let spill_notified = self.spill_done.notified();
+            let inflight_notified = self.inflight_done.notified();
+            let rss_notified = self.rss_notify.notified();
+            tokio::pin!(spill_notified);
+            tokio::pin!(inflight_notified);
+            tokio::pin!(rss_notified);
+            spill_notified.as_mut().enable();
+            inflight_notified.as_mut().enable();
+            rss_notified.as_mut().enable();
+
+            let rss_hard = self.rss_hard_backpressure.load(Ordering::Acquire);
+            let spill_used = self.spill_used_bytes.load(Ordering::Acquire);
+            let (exceeds_dirty_cap, spill_capped_and_ram_full, any_inflight_bos, has_dirty) = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let total_dirty = st.total_dirty_bytes().saturating_add(st.inflight_bytes);
+                let inflight_spilled = spill_used.saturating_sub(st.staged_disk_bytes);
+                let inflight_ram = st.inflight_bytes.saturating_sub(inflight_spilled);
+                let ram_used = st
+                    .ram_dirty_bytes
+                    .saturating_add(st.pending_enoent_bytes as u64)
+                    .saturating_add(inflight_ram);
+                let dirty_cap_hit = self.cfg.max_dirty_bytes_total > 0
+                    && total_dirty > 0
+                    && total_dirty.saturating_add(data.len() as u64)
+                        > self.cfg.max_dirty_bytes_total;
+                let spill_cannot_accept = self.cfg.max_spill_bytes == 0
+                    || spill_used.saturating_add(data.len() as u64) > self.cfg.max_spill_bytes
+                    || !stage_has_space;
+                let spill_cap_hit = ram_used > 0
+                    && ram_used.saturating_add(data.len() as u64) > self.cfg.ram_write_bytes
+                    && spill_cannot_accept;
+                (
+                    dirty_cap_hit,
+                    spill_cap_hit,
+                    !st.inflight.is_empty(),
+                    !st.dirty.is_empty(),
+                )
+            };
+
+            if !rss_hard && !exceeds_dirty_cap && !spill_capped_and_ram_full {
+                break;
+            }
+            let rem = hard_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                self.metrics
+                    .dirty_backpressure_timeouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if rss_hard {
+                    return Err(Error::new(
+                        libc::EAGAIN,
+                        "RSS hard memory cap write backpressure timeout",
+                    ));
+                }
+                if spill_capped_and_ram_full {
+                    return Err(Error::new(
+                        libc::ENOSPC,
+                        "NVMe spill cap or free-space floor reached while waiting for dirty flush",
+                    ));
+                }
+                return Err(Error::new(
+                    libc::EBUSY,
+                    "max_dirty_bytes_total cap reached while waiting for dirty flush",
+                ));
+            }
+            self.flush_trigger.notify_one();
+            if !any_inflight_bos && has_dirty {
+                let step_wait = rem.min(Duration::from_millis(100));
+                let _ = tokio::time::timeout(step_wait, self.flush_inner(0, false, false)).await;
+            } else {
+                let step_wait = rem.min(Duration::from_millis(50));
+                let _ = tokio::time::timeout(step_wait, async {
+                    tokio::select! {
+                        _ = spill_notified => {}
+                        _ = inflight_notified => {}
+                        _ = rss_notified => {}
+                    }
+                })
+                .await;
+            }
+            stage_has_space = self.cache.has_stage_free_floor(data.len() as u64);
+        }
 
         // Soft streaming RAM backpressure before NVMe spill: when an active BOS upload wave
         // is already draining (`inflight_bytes > 0`) and RAM approaches 7/8 of `ram_write_bytes`,
@@ -3234,6 +3636,7 @@ impl DataEngine {
                 mount_id,
                 fresh_inode,
                 has_cached_plan,
+                stage_has_space,
                 false,
                 &mut preloaded,
             ) {
@@ -3264,6 +3667,7 @@ impl DataEngine {
         mount_id: u64,
         fresh_inode: bool,
         has_cached_plan: bool,
+        stage_has_space: bool,
         sync_only: bool,
         preloaded: &mut HashMap<(u64, PathBuf), DirtySpans>,
     ) -> std::result::Result<(Vec<Arc<SpillFile>>, Vec<SpillJob>, bool), TryWriteErr> {
@@ -3276,6 +3680,13 @@ impl DataEngine {
             let ram_used = st
                 .ram_dirty_bytes
                 .saturating_add(st.pending_enoent_bytes as u64);
+            let total_dirty = st.total_dirty_bytes().saturating_add(st.inflight_bytes);
+            if self.cfg.max_dirty_bytes_total > 0
+                && total_dirty > 0
+                && total_dirty.saturating_add(data.len() as u64) > self.cfg.max_dirty_bytes_total
+            {
+                return Err(TryWriteErr::NeedsAsync);
+            }
             // Hard backpressure: in-flight spills or total RAM already saturate budget, or
             // spill is in ENOSPC backoff, or streaming soft backpressure applies.
             if (self.in_flight_spills.load(Ordering::Acquire) > 0
@@ -3545,9 +3956,11 @@ impl DataEngine {
             .ram_dirty_bytes
             .saturating_sub(st.spilling_ram_bytes)
             .saturating_add(st.pending_enoent_bytes as u64);
-        let spill_allowed = st
-            .spill_backoff_until
-            .is_none_or(|until| Instant::now() >= until);
+        let spill_allowed = stage_has_space
+            && self.cfg.max_spill_bytes > 0
+            && st
+                .spill_backoff_until
+                .is_none_or(|until| Instant::now() >= until);
         if unspilling_ram > self.cfg.ram_write_bytes && spill_allowed {
             let target_ram = self.cfg.ram_write_bytes * 3 / 4;
             let mut planned_ram = unspilling_ram;
@@ -3567,12 +3980,25 @@ impl DataEngine {
                     return false;
                 };
                 dc.in_spill_queue = false;
-                let rb = match &dc.storage {
-                    ChunkStorage::Ram(spans) => spans.byte_len() as u64,
-                    ChunkStorage::Frozen(spans) => spans.byte_len() as u64,
+                let (rb, est_disk_len) = match &dc.storage {
+                    ChunkStorage::Ram(spans) => {
+                        let rb = spans.byte_len() as u64;
+                        let dl = 4u64.saturating_add(
+                            spans
+                                .spans
+                                .values()
+                                .map(|v| 8u64.saturating_add(v.len() as u64))
+                                .sum::<u64>(),
+                        );
+                        (rb, dl)
+                    }
+                    ChunkStorage::Frozen(spans) => (spans.byte_len() as u64, spans.serialized_len()),
                     ChunkStorage::Spilling { .. } | ChunkStorage::Spilled { .. } => return false,
                 };
                 if rb == 0 {
+                    return false;
+                }
+                if !self.try_reserve_spill_bytes(est_disk_len) {
                     return false;
                 }
                 let arc_frozen = match &mut dc.storage {
@@ -3601,10 +4027,12 @@ impl DataEngine {
                         spill_id,
                         path: spill_path,
                         ram_bytes: rb,
+                        reserved_disk_bytes: est_disk_len,
                         spans: arc_spans,
                     });
                     return true;
                 }
+                self.release_spill_bytes(est_disk_len);
                 false
             };
 
@@ -3701,10 +4129,21 @@ impl DataEngine {
                 let metrics = Arc::clone(&self.metrics);
                 let sem = Arc::clone(&self.spill_sem);
                 let in_flight = Arc::clone(&self.in_flight_spills);
+                let spill_used_bytes = Arc::clone(&self.spill_used_bytes);
                 let done = Arc::clone(&self.spill_done);
                 let flush_trigger = Arc::clone(&self.flush_trigger);
                 handle.spawn(async move {
-                    let _guard = SpillFlightGuard { in_flight, done };
+                    let _guard = SpillFlightGuard {
+                        in_flight,
+                        done: Arc::clone(&done),
+                    };
+                    let spill_file = Arc::new(SpillFile::tracked(
+                        job.path.clone(),
+                        job.reserved_disk_bytes,
+                        spill_used_bytes,
+                        Arc::clone(&metrics),
+                        done,
+                    ));
                     let Ok(_permit) = sem.acquire_owned().await else {
                         revert_spilling_on_error(
                             &state,
@@ -3716,9 +4155,6 @@ impl DataEngine {
                         );
                         return;
                     };
-                    let spill_file = Arc::new(SpillFile {
-                        path: job.path.clone(),
-                    });
                     let file_for_io = Arc::clone(&spill_file);
                     let spans_for_io = Arc::clone(&job.spans);
                     let io_res = tokio::task::spawn_blocking(move || {
@@ -3769,9 +4205,13 @@ impl DataEngine {
                     in_flight: Arc::clone(&self.in_flight_spills),
                     done: Arc::clone(&self.spill_done),
                 };
-                let spill_file = Arc::new(SpillFile {
-                    path: job.path.clone(),
-                });
+                let spill_file = Arc::new(SpillFile::tracked(
+                    job.path.clone(),
+                    job.reserved_disk_bytes,
+                    Arc::clone(&self.spill_used_bytes),
+                    Arc::clone(&self.metrics),
+                    Arc::clone(&self.spill_done),
+                ));
                 let serialized = job.spans.serialize();
                 let disk_len = serialized.len() as u64;
                 let meta: Vec<(usize, usize)> = job
@@ -8938,7 +9378,7 @@ impl DataEngine {
         len: usize,
         min_generation: Option<u64>,
     ) -> Option<Vec<u8>> {
-        if ino == 0 || self.has_dirty_inode(ino) {
+        if ino == 0 || self.has_dirty_inode(ino) || self.qos.has_read_limits() {
             return None;
         }
         if len == 0 {
@@ -9043,6 +9483,28 @@ impl DataEngine {
         if reqs.is_empty() {
             return Vec::new();
         }
+        let total_req_bytes: u64 = reqs.iter().map(|r| r.size as u64).sum();
+        if self.qos.has_read_limits() {
+            match self.qos.charge_read(total_req_bytes).await {
+                Ok(waited_ns) => {
+                    if waited_ns > 0 {
+                        self.metrics
+                            .qos_throttled_ns_total
+                            .fetch_add(waited_ns, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => return (0..reqs.len()).map(|_| Err(e.clone())).collect(),
+            }
+        }
+        let bp_timeout = Duration::from_millis(self.cfg.dirty_backpressure_timeout_ms.max(1));
+        let _inflight_permit = match self
+            .inflight_data_budget
+            .acquire(total_req_bytes, bp_timeout)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => return (0..reqs.len()).map(|_| Err(e.clone())).collect(),
+        };
         // Retry any backoff-eligible `pending_enoent` entries for requested inodes before
         // reading so metadata converges once `dtfs.ko` J_CREATE lands without hammering
         // `dtfs-server` on every hot read.
@@ -9818,6 +10280,47 @@ impl DataEngine {
             }
         }
         Ok(resolved)
+    }
+}
+
+/// [`RssGovernorHooks`] implementation wiring the unified 500ms RSS governor into a
+/// standalone [`DataEngine`].
+pub struct DataEngineRssHooks {
+    engine: Arc<DataEngine>,
+}
+
+impl DataEngineRssHooks {
+    pub fn new(engine: Arc<DataEngine>) -> Arc<Self> {
+        Arc::new(Self { engine })
+    }
+}
+
+impl RssGovernorHooks for DataEngineRssHooks {
+    fn on_sample(&self, rss_bytes: u64, limit_bytes: u64, _level: RssPressureLevel) {
+        self.engine
+            .metrics
+            .rss_bytes
+            .store(rss_bytes, Ordering::Relaxed);
+        self.engine
+            .metrics
+            .rss_limit_bytes
+            .store(limit_bytes, Ordering::Relaxed);
+    }
+
+    fn on_soft_pressure(&self, first_entry: bool) {
+        self.engine.apply_rss_pressure_soft(first_entry);
+    }
+
+    fn on_hard_pressure(&self, first_entry: bool) {
+        self.engine.apply_rss_pressure_hard(first_entry);
+    }
+
+    fn on_recover_normal(&self) {
+        self.engine.recover_rss_normal();
+    }
+
+    fn on_release_hard_backpressure(&self) {
+        self.engine.release_rss_hard_backpressure();
     }
 }
 
@@ -13155,7 +13658,7 @@ mod tests {
             let di = st.dirty.get_mut(&9503).unwrap();
             let dc = di.chunks.get_mut(&0).unwrap();
             dc.storage = ChunkStorage::Spilled {
-                file: Arc::new(SpillFile { path: missing_path }),
+                file: Arc::new(SpillFile::untracked(missing_path)),
                 disk_bytes: 4096,
                 spans_meta: vec![(0, 4096)],
             };
@@ -13702,6 +14205,184 @@ mod tests {
         assert_eq!(got, payload);
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn hard_spill_cap_dirty_cap_and_inflight_budget_enforce_backpressure_and_timeout() {
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-hard-limits-wb-{}-{}",
+            std::process::id(),
+            STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&workdir);
+
+        // 1. Test `max_spill_bytes` hard cap + `dirty_backpressure_timeout_ms` returning ENOSPC
+        //    when RAM is full and the flush target is unreachable/paused.
+        let mut cfg = Config::default();
+        cfg.cache_dir = workdir.join("cache").to_string_lossy().to_string();
+        cfg.ram_write_bytes = 2 * CHUNK as u64;
+        cfg.ram_read_bytes = 4 * CHUNK as u64;
+        cfg.disk_cache_bytes = 4 * CHUNK as u64;
+        cfg.max_spill_bytes = CHUNK as u64 + 4096; // Fits at most 1 spilled 1 MiB chunk.
+        cfg.max_dirty_bytes_total = 16 * CHUNK as u64;
+        cfg.dirty_backpressure_timeout_ms = 120;
+        cfg.disk_cache_min_free_bytes = 0;
+        cfg.write_bps = Some(0); // Pause BOS uploads so flush cannot drain during backpressure test.
+        let cfg = Arc::new(cfg);
+
+        let metrics = Arc::new(Metrics::default());
+        let cache = CacheManager::open(
+            Path::new(&cfg.cache_dir),
+            cfg.ram_read_bytes,
+            cfg.disk_cache_bytes,
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+        struct AlwaysBusyAuthority;
+        impl crate::meta_client::LocalDirectAuthority for AlwaysBusyAuthority {
+            fn get_layout(&self) -> Result<dtfs_proto_types::direct::DirectStorageLayout> {
+                Err(Error::new(libc::EAGAIN, "busy"))
+            }
+            fn check_digests(
+                &self,
+                _req: &dtfs_proto_types::direct::DirectCheckDigestsRequest,
+            ) -> Result<dtfs_proto_types::direct::DirectCheckDigestsReply> {
+                Err(Error::new(libc::EAGAIN, "busy"))
+            }
+            fn read_plan_batch(
+                &self,
+                _req: &dtfs_proto_types::direct::DirectReadPlanBatchRequest,
+            ) -> Result<dtfs_proto_types::direct::DirectReadPlanBatchReply> {
+                Err(Error::new(libc::EAGAIN, "busy"))
+            }
+            fn commit_batch(
+                &self,
+                _req: &DirectCommitBatchRequest,
+            ) -> Result<DirectCommitBatchReply> {
+                Err(Error::new(libc::EAGAIN, "busy"))
+            }
+            fn upload_lease(
+                &self,
+                _req: &dtfs_proto_types::direct::DirectUploadLeaseRequest,
+            ) -> Result<dtfs_proto_types::direct::DirectUploadLeaseReply> {
+                Err(Error::new(libc::EAGAIN, "busy"))
+            }
+        }
+        let meta = Arc::new(MetaClient::new_local_ffi(
+            Arc::new(crate::meta_client::LocalServerFfi::new(Arc::new(
+                AlwaysBusyAuthority,
+            ))),
+            1000,
+            Arc::clone(&metrics),
+        ));
+        let bos_dir = workdir.join("bos");
+        let bos = Arc::new(BosPool::new_local(bos_dir, 4, Arc::clone(&metrics)).unwrap());
+        bos.set_write_rate_bps(Some(0)); // Pause writes -> flush returns EAGAIN.
+        let eng = DataEngine::new(
+            Arc::clone(&cfg),
+            meta,
+            bos,
+            cache,
+            Arc::clone(&metrics),
+            4 * CHUNK,
+        )
+        .unwrap();
+
+        let one_mb = vec![0x3Cu8; CHUNK];
+        // Chunk 0, 1 fit in RAM (2 MiB).
+        eng.write_async_with_fresh(5001, 0, &one_mb, DirectMtimeMode::Now, 0, 1, true)
+            .await
+            .unwrap();
+        eng.write_async_with_fresh(
+            5001,
+            CHUNK as u64,
+            &one_mb,
+            DirectMtimeMode::Now,
+            0,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        // Chunk 2 pushes RAM > 2 MiB and spills 1 chunk (~1 MiB + 12 B) to NVMe stage.
+        eng.write_async_with_fresh(
+            5001,
+            2 * CHUNK as u64,
+            &one_mb,
+            DirectMtimeMode::Now,
+            0,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        eng.wait_pending_spills().await;
+        assert!(
+            eng.spill_used_bytes() > 0 && eng.spill_used_bytes() <= cfg.max_spill_bytes,
+            "spill_used_bytes={} must be tracked strictly within max_spill_bytes={}",
+            eng.spill_used_bytes(),
+            cfg.max_spill_bytes
+        );
+
+        // Chunk 3 overflows RAM AND cannot spill because `spill_used_bytes` is already at cap:
+        // must backpressure until timeout and return ENOSPC!
+        let err = eng
+            .write_async_with_fresh(
+                5001,
+                3 * CHUNK as u64,
+                &one_mb,
+                DirectMtimeMode::Now,
+                0,
+                1,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            libc::ENOSPC,
+            "expected ENOSPC on spill cap exhaustion, got {err}"
+        );
+        assert!(metrics.dirty_backpressure_timeouts_total.load(Ordering::Relaxed) >= 1);
+
+        // Discard inode -> drops SpillFile -> spill_used_bytes MUST return to exact 0!
+        eng.discard(5001);
+        for _ in 0..50 {
+            if eng.spill_used_bytes() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(eng.spill_used_bytes(), 0);
+        assert_eq!(metrics.spill_used_bytes.load(Ordering::Relaxed), 0);
+
+        // 2. Test RSS hard pressure backpressure returning EAGAIN after timeout.
+        eng.apply_rss_pressure_hard(true);
+        assert!(eng.is_rss_hard_backpressure());
+        assert!(eng.try_write_sync(5002, 0, &one_mb[..4096], DirectMtimeMode::Now, 0, 1).is_none());
+        let rss_err = eng
+            .write_async_with_fresh(5002, 0, &one_mb[..4096], DirectMtimeMode::Now, 0, 1, true)
+            .await
+            .unwrap_err();
+        assert_eq!(rss_err.code, libc::EAGAIN);
+        eng.recover_rss_normal();
+        assert!(!eng.is_rss_hard_backpressure());
+
+        // 3. Test `InflightDataBudget` cap & release.
+        let budget = InflightDataBudget::new(8192, Arc::clone(&metrics));
+        let p1 = budget.acquire(8192, Duration::from_millis(50)).await.unwrap();
+        assert_eq!(budget.used_bytes(), 8192);
+        let err = budget.acquire(4096, Duration::from_millis(40)).await;
+        assert!(err.is_err());
+        assert_eq!(err.err().unwrap().code, libc::EAGAIN);
+        drop(p1);
+        assert_eq!(budget.used_bytes(), 0);
+        let p2 = budget.acquire(4096, Duration::from_millis(50)).await.unwrap();
+        assert_eq!(budget.used_bytes(), 4096);
+        drop(p2);
+        assert_eq!(budget.used_bytes(), 0);
+
         let _ = std::fs::remove_dir_all(&workdir);
     }
 }
