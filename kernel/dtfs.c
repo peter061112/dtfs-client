@@ -9033,12 +9033,33 @@ static int dtfs_sync_size(struct inode *inode, loff_t newsize)
  }
 }
 
+static int dtfs_fallocate_shift_target(int mode, loff_t offset, loff_t length,
+                                       loff_t size, loff_t *target)
+{
+ /* DTFS advertises PAGE_SIZE blocks. COLLAPSE must leave a tail.
+  * INSERT may add more bytes than the length of the old tail. */
+ if (mode != FALLOC_FL_COLLAPSE_RANGE && mode != FALLOC_FL_INSERT_RANGE)
+  return -EOPNOTSUPP;
+ if (offset < 0 || length <= 0 || !IS_ALIGNED(offset | length, PAGE_SIZE) ||
+     offset >= size)
+  return -EINVAL;
+ if (mode == FALLOC_FL_COLLAPSE_RANGE) {
+  if (length >= size - offset)
+   return -EINVAL;
+  *target = size - length;
+ } else {
+  if (size > MAX_LFS_FILESIZE - length)
+   return -EFBIG;
+  *target = size + length;
+ }
+ return 0;
+}
+
 static int dtfs_fallocate_emulate(struct file *file, int mode, loff_t offset,
-                                  loff_t length)
+                                  loff_t length, loff_t size)
 {
  struct inode *inode = file_inode(file);
  struct address_space *mapping = inode->i_mapping;
- loff_t size = i_size_read(inode);
  int ret = 0;
 
  if (mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE)) {
@@ -9048,10 +9069,10 @@ static int dtfs_fallocate_emulate(struct file *file, int mode, loff_t offset,
   loff_t tail_len = size - tail_off;
   u64 scratch;
   char *tail;
+  const loff_t max_shift = 16 << 20;
 
-  if (offset + length > size || tail_len < 0)
-   return -EINVAL;
-  if (tail_len > (16 << 20))
+  /* Bound all page writes, including zeroing a newly inserted gap. */
+  if (tail_len > max_shift || (insert && length > max_shift - tail_len))
    return -EOPNOTSUPP;
   /* The saved tail and at most one temporary read page coexist with
    * the separately charged page cache. Reserve before touching data. */
@@ -9154,6 +9175,7 @@ static long dtfs_fallocate(struct file *file, int mode, loff_t offset, loff_t le
  struct dtfs_file *df = file->private_data;
  struct dtfs_quota_edit change;
  loff_t size_before, target;
+ bool shift = mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE);
  unsigned int op;
  int ret;
  if (!df)
@@ -9172,6 +9194,13 @@ static long dtfs_fallocate(struct file *file, int mode, loff_t offset, loff_t le
  ret = dtfs_acl_check_dentry(sbi, file->f_path.dentry, DTFS_ACL_PERM_WRITE);
  if (ret)
   return ret;
+ /* Reject invalid shifts before dirty admission can kick writeback.
+  * Admission can sleep, so recheck the size under inode_lock below. */
+ if (shift) {
+  ret = dtfs_fallocate_shift_target(mode, offset, length, i_size_read(inode), &target);
+  if (ret)
+   return ret;
+ }
  if (!(mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_COLLAPSE_RANGE))) {
   ret = dtfs_hard_dirty_admit(sbi, (u64)length);
   if (ret)
@@ -9182,13 +9211,13 @@ static long dtfs_fallocate(struct file *file, int mode, loff_t offset, loff_t le
   * the inode lock excludes concurrent size changes. */
  size_before = i_size_read(inode);
  target = size_before;
- if (mode & FALLOC_FL_INSERT_RANGE) {
-  if (size_before > MAX_LFS_FILESIZE - length) {
+ if (shift) {
+  ret = dtfs_fallocate_shift_target(mode, offset, length, size_before, &target);
+  if (ret) {
    inode_unlock(inode);
-   return -EFBIG;
+   return ret;
   }
-  target += length;
- } else if (!(mode & (FALLOC_FL_KEEP_SIZE | FALLOC_FL_COLLAPSE_RANGE))) {
+ } else if (!(mode & FALLOC_FL_KEEP_SIZE)) {
   target = max(size_before, offset + length);
  }
  ret = dtfs_quota_begin(inode, target, &change);
@@ -9197,9 +9226,9 @@ static long dtfs_fallocate(struct file *file, int mode, loff_t offset, loff_t le
   return ret;
  }
  down_write(&inode->i_mapping->invalidate_lock);
- if (mode & FALLOC_FL_PUNCH_HOLE) {
-  /* Staged slots own whole pages, including bytes outside the punch.
-   * Drain them before dirty pages and abort the punch on writeback error. */
+ if (shift || (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE))) {
+  /* A clean page can still have staged bytes at its old offset. Drain
+   * them before reading a tail or replacing any part of the range. */
   dtfs_stage_barrier_begin(sbi);
   ret = dtfs_writeback_sync(inode, 0, LLONG_MAX);
   dtfs_stage_barrier_end(sbi);
@@ -9238,7 +9267,7 @@ static long dtfs_fallocate(struct file *file, int mode, loff_t offset, loff_t le
    ret = dtfs_rpc(inode->i_sb, DTFS_FALLOC, inode->i_ino, ffh, offset, length,
                   mode, NULL, 0, NULL, 0, NULL);
   if (ret == -EOPNOTSUPP)
-   ret = dtfs_fallocate_emulate(file, mode, offset, length);
+   ret = dtfs_fallocate_emulate(file, mode, offset, length, size_before);
   else if (!ret && change.reserved) {
    /* Server growth has committed even if the post-op GETATTR fails. */
    dtfs_quota_settle(inode, &change, target);
@@ -9277,8 +9306,9 @@ static long dtfs_fallocate(struct file *file, int mode, loff_t offset, loff_t le
   dtfs_bump_write_gen(inode);
   dtfs_dedup_invalidate_inode(inode);
   if (dtfs_local_dir_fastpath(sbi)) {
-   if (!(mode & FALLOC_FL_KEEP_SIZE) &&
-       (loff_t)(offset + length) > i_size_read(inode))
+   if (shift)
+    i_size_write(inode, target);
+   else if (!(mode & FALLOC_FL_KEEP_SIZE) && offset + length > i_size_read(inode))
     i_size_write(inode, offset + length);
    dtfs_touch_inode_local(inode);
   }
