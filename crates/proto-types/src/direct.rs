@@ -203,6 +203,12 @@ pub enum DirectMtimeMode {
     Now,
     Preserve,
     Set,
+    /// Clientd converts these zeroing writes to Set and carries the allocation
+    /// change in the same object commit. Tail covers a short final page.
+    #[serde(skip)]
+    Punch,
+    #[serde(skip)]
+    PunchTail,
 }
 
 /// One committed file chunk write pointing to an already-uploaded chunk/pack member.
@@ -213,6 +219,15 @@ pub struct DirectWriteCommit {
     pub chunk_index: u64,
     /// Valid byte length of this chunk (`1..=CHUNK`).
     pub chunk_len: u32,
+    /// Pages touched by this write, excluding RMW base bytes and zero padding.
+    /// One bit per 4 KiB page, low bit first. Older clients and fully written
+    /// chunks omit the bitmap and allocate the entire valid extent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_pages: Option<[u64; 4]>,
+    /// Whole pages removed in the same commit. A preserved prefix may
+    /// replace the object without adding any newly allocated pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub punched_pages: Option<[u64; 4]>,
     /// Minimum resulting file size (`stat.size = stat.size.max(file_size)`, or exact if `exact_size`).
     pub file_size: u64,
     /// When true, sets `stat.size = file_size` (used after local truncate + tail flush).
@@ -387,6 +402,24 @@ impl DirectWriteCommit {
         if self.chunk_len == 0 || self.chunk_len as usize > CHUNK {
             return Err(Error::new(libc::EINVAL, "invalid chunk_len"));
         }
+        let end = self.chunk_index.checked_mul(CHUNK as u64)
+            .and_then(|start| start.checked_add(u64::from(self.chunk_len)))
+            .ok_or_else(|| Error::new(libc::EFBIG, "chunk offset overflow"))?;
+        if end > self.file_size {
+            return Err(Error::new(libc::EINVAL, "chunk beyond committed size"));
+        }
+        if let Some(words) = self.written_pages {
+            let pages = self.chunk_len.div_ceil(4096) as usize;
+            let removed = self.punched_pages.unwrap_or_default();
+            if words.iter().enumerate().any(|(i, &bits)| {
+                bits & removed[i] != 0 ||
+                    (bits | removed[i]).checked_shr(pages.saturating_sub(i * 64) as u32).unwrap_or(0) != 0
+            }) {
+                return Err(Error::new(libc::EINVAL, "overlapping or out-of-range pages"));
+            }
+        } else if self.punched_pages.is_some() {
+            return Err(Error::new(libc::EINVAL, "punch without write mask"));
+        }
         Ok(())
     }
 }
@@ -556,6 +589,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_write_pages_are_optional_and_bounded_by_payload() {
+        let old = serde_json::json!({
+            "ino": 42, "chunk_index": 1, "chunk_len": 4097, "file_size": CHUNK + 4097,
+            "digest": "a".repeat(64)
+        });
+        let mut write: DirectWriteCommit = serde_json::from_value(old).unwrap();
+        assert!(write.validate().is_ok());
+        assert!(serde_json::to_value(&write).unwrap().get("written_pages").is_none());
+        for bad in [[4, 0, 0, 0], [1, 0, 0, 1]] {
+            write.written_pages = Some(bad);
+            assert_eq!(write.validate().unwrap_err().code, libc::EINVAL);
+        }
+        write.written_pages = Some([2, 0, 0, 0]);
+        assert!(write.validate().is_ok());
+        write.punched_pages = Some([2, 0, 0, 0]);
+        assert_eq!(write.validate().unwrap_err().code, libc::EINVAL);
+        write.written_pages = Some([0; 4]);
+        assert!(write.validate().is_ok());
+        write.punched_pages = Some([4, 0, 0, 0]);
+        assert_eq!(write.validate().unwrap_err().code, libc::EINVAL);
+        write.punched_pages = None;
+        write.chunk_len = CHUNK as u32;
+        write.exact_size = true;
+        assert_eq!(write.validate().unwrap_err().code, libc::EINVAL);
+        write.file_size = 2 * CHUNK as u64;
+        write.written_pages = Some([0, 0, 0, 1 << 63]);
+        assert!(write.validate().is_ok());
+        let wire = serde_json::to_vec(&write).unwrap();
+        assert_eq!(serde_json::from_slice::<DirectWriteCommit>(&wire).unwrap(), write);
+        write.chunk_index = u64::MAX;
+        assert_eq!(write.validate().unwrap_err().code, libc::EFBIG);
+    }
+
+    #[test]
     fn direct_layout_wire_compat_without_v03_fields() {
         let legacy_json = r#"{
             "layout_epoch": 7,
@@ -630,6 +697,8 @@ mod tests {
         assert!(pack.validate().is_ok());
 
         let write = DirectWriteCommit {
+            written_pages: None,
+            punched_pages: None,
             ino: 42,
             chunk_index: 0,
             chunk_len: 128,

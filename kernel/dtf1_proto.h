@@ -387,6 +387,11 @@ struct dtfs_snap_clone_request {
 #define DTFS_CAP_DIST_LOCK (1U << 23)
 #define DTFS_CAP_FALLOCATE (1U << 24)
 #define DTFS_CAP_PREFIX_ACL (1U << 25)
+/* CLONE(38) can compare both EOFs under the same locks as publication. */
+#define DTFS_CAP_CLONE_EXPECT_SIZE (1U << 26)
+/* RENAME(14) can return the whiteout number in the mutation reply. */
+#define DTFS_CAP_WHITEOUT_INO (1U << 27)
+#define DTFS_RENAME_WANT_WHITEOUT_INO (1U << 30)
 #define DTFS_WRITE_FLAG_FRESH_INODE (1U << 29)
 /* DTFS_DATA_BARRIER(46) request header flags. */
 #define DTFS_BARRIER_FLUSH 1U
@@ -479,11 +484,15 @@ struct dtfs_meta_item {
 } __packed;
 
 /* Opcode 38 CLONE (whole-file reflink) request payload.  Source inode and
- * handle travel in the request header (ino/fh); header offset, size and
- * flags are reserved and must be 0.  The reply payload is empty.  The
+ * handle travel in the request header (ino/fh). With flags=0, offset and
+ * size must be zero. With DTFS_CLONE_EXPECT_SIZE, size is the expected
+ * source EOF and offset is the expected prior destination EOF.
+ * A mismatch returns -EAGAIN before either inode changes.
+ * The flag requires DTFS_CAP_CLONE_EXPECT_SIZE. The reply is empty. The
  * destination handle must be writable (an O_RDONLY dst handle is EBADF,
  * exactly like WRITE(10)) and the destination must not hold data (EBUSY).
  * Full errno contract: kernel/WIRE.md "CLONE errno 契约". */
+#define DTFS_CLONE_EXPECT_SIZE (1U << 0)
 struct dtfs_clone_request {
  __be64 dst_ino, dst_fh;
 } __packed;
@@ -535,6 +544,10 @@ struct dtfs_qos_policy_wire {
 #define DTFS_LOCK_TYPE_WR    2U
 #define DTFS_LOCK_TYPE_UN    3U
 #define DTFS_LOCK_F_NONBLOCK (1U << 0)
+/* Opt in to Linux flock conversion semantics. On a conflicting upgrade
+ * -EALREADY means the old shared lock was dropped, with no new grant.
+ * Clients mirror that release locally and report EAGAIN or keep waiting. */
+#define DTFS_LOCK_F_REPORT_CONVERSION (1U << 1)
 struct dtfs_lock_request {
  __be64 owner;
  __be64 start;
@@ -847,6 +860,8 @@ static inline void dtf1_proto_build_asserts(void)
  BUILD_BUG_ON(DTFS_CAP_DIST_LOCK != (1U << 23));
  BUILD_BUG_ON(DTFS_CAP_FALLOCATE != (1U << 24));
  BUILD_BUG_ON(DTFS_CAP_PREFIX_ACL != (1U << 25));
+ BUILD_BUG_ON(DTFS_CAP_CLONE_EXPECT_SIZE != (1U << 26));
+ BUILD_BUG_ON(DTFS_CAP_WHITEOUT_INO != (1U << 27));
  BUILD_BUG_ON(DTFS_WRITE_FLAG_FRESH_INODE != (1U << 29));
  BUILD_BUG_ON(DTFS_BARRIER_FLUSH != 1U || DTFS_BARRIER_TRUNCATE != 2U ||
               DTFS_BARRIER_DISCARD != 3U || DTFS_BARRIER_INVALIDATE != 4U ||

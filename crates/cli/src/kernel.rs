@@ -13,6 +13,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     os::fd::AsRawFd,
     os::unix::ffi::OsStrExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
 
@@ -55,6 +56,9 @@ pub struct MountOptions {
     pub exclusive: bool,
     pub local_meta: Option<bool>,
     pub dirty_age_ms: u64,
+    /// Optional background reclaim target for clean pages of closed, unmapped files.
+    /// This is a soft target within cache_bytes. None and zero disable it.
+    pub clean_page_target_bytes: Option<u64>,
     /// Server-negotiated META_BATCH framing (op35).  Default on; `false`
     /// translates to the module's `meta_batch=off` regression switch, which
     /// delivers CLOSE/SETATTR one op per round trip even when the server
@@ -99,7 +103,7 @@ pub struct MountOptions {
     pub quota_inodes: Option<u64>,
 }
 
-/// `cache_disk_path`/`bytes`/`percent`/`verify` per-mount overrides.  The
+/// `cache_disk_path`/`bytes`/`percent`/`verify`/`dirty_bytes` per-mount overrides. The
 /// node-level `cache_disk_min_free_bytes` and `cache_disk_block_bytes` are
 /// module parameters only (frozen design), so a kernel mount that passes
 /// `--cache-disk-min-free-bytes` or `--cache-disk-block-bytes` is refused.
@@ -109,6 +113,8 @@ pub struct CacheDiskOptions {
     pub bytes: Option<u64>,
     pub percent: Option<u32>,
     pub verify: Option<bool>,
+    /// None inherits the module setting. Some(0) explicitly disables staging.
+    pub dirty_bytes: Option<u64>,
 }
 
 impl CacheDiskOptions {
@@ -117,6 +123,17 @@ impl CacheDiskOptions {
             && self.bytes.is_none()
             && self.percent.is_none()
             && self.verify.is_none()
+            && self.dirty_bytes.is_none()
+    }
+
+    pub fn validate_staging(&self, exclusive: bool, readonly: bool) -> Result<()> {
+        if self.dirty_bytes.is_some() && (!exclusive || readonly || self.path.is_none()) {
+            return Err(Error::new(
+                libc::EINVAL,
+                "--cache-disk-dirty-bytes requires --cache-disk PATH and a writable --exclusive true kernel mount",
+            ));
+        }
+        Ok(())
     }
 
     /// Mirrors the kernel validator (kernel/dtfs_cache_disk.h) so a bad
@@ -148,6 +165,14 @@ impl CacheDiskOptions {
                 ));
             }
         }
+        if let Some(bytes) = self.dirty_bytes {
+            if bytes != 0 && !(PAGE_BYTES..=(1u64 << 40)).contains(&bytes) {
+                return Err(Error::new(
+                    libc::EINVAL,
+                    "--cache-disk-dirty-bytes must be 0 or 4096..=1099511627776",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -161,6 +186,7 @@ impl Default for MountOptions {
             exclusive: false,
             local_meta: None,
             dirty_age_ms: DEFAULT_DIRTY_AGE_MS,
+            clean_page_target_bytes: None,
             meta_batch: true,
             read_bps: None,
             write_bps: None,
@@ -247,6 +273,14 @@ impl MountOptions {
                 libc::EINVAL,
                 "--dirty-age-ms must be 100..=10000",
             ));
+        }
+        if let Some(target) = self.clean_page_target_bytes {
+            if target % PAGE_BYTES != 0 || target > self.cache_bytes {
+                return Err(Error::new(
+                    libc::EINVAL,
+                    format!("--clean-page-target-bytes must be a multiple of {PAGE_BYTES} and cannot exceed --cache-bytes"),
+                ));
+            }
         }
         if let Some(name) = &self.report_fstype {
             if !matches!(name.as_str(), "ext4" | "xfs" | "btrfs") {
@@ -344,11 +378,21 @@ pub fn registered(filesystems: &str) -> bool {
         .lines()
         .any(|line| line.split_whitespace().last() == Some("dtfs"))
 }
+#[cfg(test)]
 pub fn mount_data(
     server: SocketAddrV4,
     token_fd: i32,
     root_ino: u64,
     options: &MountOptions,
+) -> Result<CString> {
+    mount_data_with_gds(server, token_fd, root_ino, options, None)
+}
+fn mount_data_with_gds(
+    server: SocketAddrV4,
+    token_fd: i32,
+    root_ino: u64,
+    options: &MountOptions,
+    gds_dir: Option<&File>,
 ) -> Result<CString> {
     if (!options.transport_local && token_fd < 0) || root_ino == 0 {
         return Err(Error::new(
@@ -357,6 +401,7 @@ pub fn mount_data(
         ));
     }
     options.validate()?;
+    options.cache_disk.validate_staging(options.exclusive, gds_dir.is_some())?;
     let mut data = if options.transport_local {
         let mut s = format!(
             "transport=local,root_ino={},cache_bytes={},rpc_slots={},sock_buf_bytes={},dirty_age_ms={}",
@@ -383,6 +428,9 @@ pub fn mount_data(
             options.dirty_age_ms
         )
     };
+    if let Some(target) = options.clean_page_target_bytes {
+        data.push_str(&format!(",clean_page_target_bytes={target}"));
+    }
     if !options.meta_batch {
         data.push_str(",meta_batch=off");
     }
@@ -405,6 +453,9 @@ pub fn mount_data(
     if let Some(name) = &options.report_fstype {
         data.push_str(&format!(",report_fstype={name}"));
     }
+    if let Some(dir) = gds_dir {
+        data.push_str(&format!(",gds_ext4_fd={}", dir.as_raw_fd()));
+    }
     if options.fsync_memory {
         data.push_str(",fsync=memory");
     }
@@ -423,6 +474,9 @@ pub fn mount_data(
         } else {
             ",cache_disk_verify=false"
         });
+    }
+    if let Some(bytes) = options.cache_disk.dirty_bytes {
+        data.push_str(&format!(",cache_disk_dirty_bytes={bytes}"));
     }
     if let Some(ds) = options.data_server {
         data.push_str(&format!(",data_addr={},data_port={}", ds.ip(), ds.port()));
@@ -484,7 +538,42 @@ pub fn mount(
     options: &MountOptions,
     readonly: bool,
 ) -> Result<()> {
-    mount_optional_token(server, Some(token_file), root_ino, target, options, readonly)
+    mount_optional_token(
+        server,
+        Some(token_file),
+        root_ino,
+        target,
+        options,
+        readonly,
+        None,
+    )
+}
+
+fn open_gds_ext4_dir(path: &Path) -> Result<File> {
+    // dtfs.ko checks the actual backing type and writable mount on this fd.
+    // statfs alone cannot distinguish ext4 from DTFS reporting ext4 magic.
+    let dir = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(io_error)?;
+    let meta = dir.metadata().map_err(io_error)?;
+    if meta.uid() != 0 || meta.mode() & 0o777 != 0o700 {
+        return Err(Error::new(
+            libc::EPERM,
+            "--gds-ext4-dir must be root-owned and mode 0700",
+        ));
+    }
+    Ok(dir)
+}
+
+fn mount_flags(readonly: bool, gds: bool) -> Result<libc::c_ulong> {
+    match (readonly, gds) {
+        (true, true) => Ok(libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC),
+        (false, true) => Err(Error::new(libc::EINVAL, "GDS snapshots must be read-only")),
+        (true, false) => Ok(libc::MS_RDONLY),
+        (false, false) => Ok(0),
+    }
 }
 
 pub fn mount_optional_token(
@@ -494,7 +583,9 @@ pub fn mount_optional_token(
     target: &Path,
     options: &MountOptions,
     readonly: bool,
+    gds_ext4_dir: Option<&Path>,
 ) -> Result<()> {
+    options.cache_disk.validate_staging(options.exclusive, readonly)?;
     ensure_registered()?;
     if !target.is_absolute()
         || target == Path::new("/")
@@ -540,15 +631,16 @@ pub fn mount_optional_token(
     let target = CString::new(target.as_os_str().as_bytes())
         .map_err(|_| Error::new(libc::EINVAL, "NUL in mount target"))?;
     let filesystem = c"dtfs";
-    let data = mount_data(server, token_fd, root_ino, options)?;
-    // SAFETY: all strings are NUL-terminated and alive until mount returns; token_file
-    // remains open in this calling process, allowing the driver to fget(token_fd).
+    let flags = mount_flags(readonly, gds_ext4_dir.is_some())?;
+    let gds_dir = gds_ext4_dir.map(open_gds_ext4_dir).transpose()?;
+    let data = mount_data_with_gds(server, token_fd, root_ino, options, gds_dir.as_ref())?;
+    // SAFETY: strings, token and optional directory FD stay live through mount(2).
     let result = unsafe {
         libc::mount(
             filesystem.as_ptr(),
             target.as_ptr(),
             filesystem.as_ptr(),
-            if readonly { libc::MS_RDONLY } else { 0 },
+            flags,
             data.as_ptr().cast(),
         )
     };
@@ -1419,6 +1511,32 @@ mod tests {
         }
     }
     #[test]
+    fn clean_page_target_is_optional_aligned_and_bounded() {
+        let server = endpoint("127.0.0.1:7942").unwrap();
+        let mut options = MountOptions::default();
+        let plain = mount_data(server, 7, 1, &options).unwrap();
+        assert!(!plain.to_str().unwrap().contains("clean_page_target_bytes"));
+        for target in [0, PAGE_BYTES, options.cache_bytes] {
+            options.clean_page_target_bytes = Some(target);
+            let data = mount_data(server, 7, 1, &options).unwrap();
+            assert_eq!(
+                data.to_str().unwrap(),
+                format!(
+                    "{},clean_page_target_bytes={target}",
+                    plain.to_str().unwrap()
+                )
+            );
+        }
+        for target in [1, PAGE_BYTES + 1, options.cache_bytes + PAGE_BYTES] {
+            options.clean_page_target_bytes = Some(target);
+            assert_eq!(
+                mount_data(server, 7, 1, &options).unwrap_err().code,
+                libc::EINVAL
+            );
+        }
+    }
+
+    #[test]
     fn meta_batch_off_is_the_only_meta_batch_translation() {
         // Default mounts leave the module's default (on) untouched: no
         // meta_batch token appears at all.
@@ -1478,6 +1596,7 @@ mod tests {
                 bytes: Some(8 << 30),
                 percent: Some(30),
                 verify: Some(false),
+                dirty_bytes: None,
             },
             ..MountOptions::default()
         };
@@ -1497,6 +1616,35 @@ mod tests {
         };
         let data = mount_data(endpoint, 7, 42, &options).unwrap();
         assert!(!data.to_str().unwrap().contains("cache_disk"));
+    }
+
+    #[test]
+    fn dirty_disk_staging_keeps_fsync_policy() {
+        let server = endpoint("127.0.0.1:7942").unwrap();
+        for dirty_bytes in [None, Some(0), Some(32 << 20)] {
+            for fsync_memory in [false, true] {
+                let options = MountOptions {
+                    cache_bytes: 512 << 20,
+                    exclusive: true,
+                    fsync_memory,
+                    cache_disk: CacheDiskOptions {
+                        path: Some("/nvme/cache".into()),
+                        dirty_bytes,
+                        ..CacheDiskOptions::default()
+                    },
+                    ..MountOptions::default()
+                };
+                let data = mount_data(server, 7, 1, &options).unwrap();
+                let fields: Vec<_> = data.to_str().unwrap().split(',').collect();
+                let dirty: Vec<_> = fields.iter()
+                    .filter_map(|s| s.strip_prefix("cache_disk_dirty_bytes="))
+                    .collect();
+                let expected = dirty_bytes.map(|n| n.to_string());
+                assert_eq!(dirty, expected.as_deref().into_iter().collect::<Vec<_>>());
+                assert_eq!(fields.contains(&"fsync=memory"), fsync_memory);
+                assert!(!fields.iter().any(|s| s.starts_with("cache_disk_dirty=")));
+            }
+        }
     }
 
     #[test]
@@ -1551,6 +1699,31 @@ mod tests {
         let data = mount_data(endpoint("192.0.2.8:9841").unwrap(), 7, 42, &options).unwrap();
         assert!(data.to_str().unwrap().ends_with(",fsync=memory"));
     }
+    #[test]
+    fn gds_ext4_fd_and_flags_are_opt_in() {
+        let dir = File::open("/").unwrap();
+        let server = endpoint("127.0.0.1:9841").unwrap();
+        let opts = MountOptions::default();
+        let plain = mount_data(server, 7, 42, &opts).unwrap();
+        let gds = mount_data_with_gds(server, 7, 42, &opts, Some(&dir)).unwrap();
+        assert!(!plain.to_str().unwrap().contains("gds_ext4_fd"));
+        assert_eq!(
+            gds.to_str().unwrap(),
+            format!(
+                "{},gds_ext4_fd={}",
+                plain.to_str().unwrap(),
+                dir.as_raw_fd()
+            )
+        );
+        assert_eq!(
+            mount_flags(true, true).unwrap(),
+            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC
+        );
+        assert!(mount_flags(false, true).is_err());
+        assert_eq!(mount_flags(false, false).unwrap(), 0);
+        assert_eq!(mount_flags(true, false).unwrap(), libc::MS_RDONLY);
+    }
+
     #[test]
     fn report_fstype_is_explicit_and_off_by_default() {
         let options = MountOptions {

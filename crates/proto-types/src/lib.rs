@@ -7,8 +7,10 @@
 
 pub mod bw;
 pub mod constants;
+pub mod dentry;
 pub mod direct;
 pub mod error;
+pub mod fuse_create_mode;
 pub mod route;
 
 pub use constants::{CHUNK, DIGEST_XATTR};

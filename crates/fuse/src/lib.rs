@@ -1037,6 +1037,14 @@ fn max_spill_file_bytes(config: &WritebackConfig) -> usize {
         .max(2 * MAX_IO)
 }
 
+/// Only live turns consume memory. A later cancellation or timeout must not
+/// let another worker pass the oldest write still awaiting admission.
+#[derive(Default)]
+struct DeferredWrites {
+    next: u64,
+    pending: BTreeSet<u64>,
+}
+
 #[derive(Default)]
 struct QueueState {
     /// Per inode, sorted non-overlapping merged segments; only the front
@@ -1078,12 +1086,8 @@ struct QueueState {
     /// periodic stats scrape never walks the registry).
     close_handles: usize,
     close_errors: u64,
-    /// Per-inode admission sequencing for deferred (budget-blocked) writes:
-    /// `defer_alloc` hands out sequence numbers, `defer_admit` is the next
-    /// sequence allowed to insert, `defer_pending` counts outstanding ones.
-    defer_alloc: BTreeMap<u64, u64>,
-    defer_admit: BTreeMap<u64, u64>,
-    defer_pending: BTreeMap<u64, usize>,
+    /// Per-inode admission sequencing for deferred (budget-blocked) writes.
+    deferred: BTreeMap<u64, DeferredWrites>,
     /// Set when the sender finalized during shutdown; late worker results are
     /// ignored instead of resurrecting queue state.
     finalized: bool,
@@ -1367,19 +1371,16 @@ impl WritebackQueue {
         if state.shutdown {
             return EnqueueOutcome::Failed(Error::new(libc::ESTALE, "writeback queue stopped"));
         }
-        let deferred = state.defer_pending.get(&ino).copied().unwrap_or(0) > 0;
+        let deferred = state.deferred.contains_key(&ino);
         // The disk lane is invisible to writers: newer writes simply cancel
         // the older staged ranges (metadata only), so only budget pressure
         // defers.
         if deferred || state.used + state.inflight + payload.len() > self.inner.config.budget_bytes
         {
-            let sequence = {
-                let next = state.defer_alloc.entry(ino).or_insert(0);
-                let sequence = *next;
-                *next = next.saturating_add(1);
-                sequence
-            };
-            *state.defer_pending.entry(ino).or_insert(0) += 1;
+            let turns = state.deferred.entry(ino).or_default();
+            let sequence = turns.next;
+            turns.next = sequence.saturating_add(1);
+            turns.pending.insert(sequence);
             return EnqueueOutcome::Deferred { payload, sequence };
         }
         queue_insert(
@@ -1414,8 +1415,6 @@ impl WritebackQueue {
         writeback_args(ino, offset, payload.len())?;
         // Wait-first (A20): admission and budget waits run up to the pressure
         // window, then answer EAGAIN so the app retries instead of losing data.
-        // Wait-first (A20): admission and budget waits run up to the pressure
-        // window, then answer EAGAIN so the app retries instead of losing data.
         let started = Instant::now();
         let deadline = started + self.inner.config.admission_timeout;
         let claim_degraded = || {
@@ -1437,8 +1436,11 @@ impl WritebackQueue {
         // match dispatcher order. Earlier turns always advance, even on
         // terminal errors, so this cannot deadlock.
         loop {
-            let admit = state.defer_admit.get(&ino).copied().unwrap_or(0);
-            if admit >= sequence || state.shutdown || claim_degraded() {
+            let admit = state
+                .deferred
+                .get(&ino)
+                .and_then(|turns| turns.pending.first());
+            if admit == Some(&sequence) || state.shutdown || claim_degraded() {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2413,21 +2415,11 @@ fn merge_segments(segments: &mut Vec<Segment>) {
 }
 
 fn advance_deferred(state: &mut QueueState, ino: u64, sequence: u64) {
-    let next = state.defer_admit.get(&ino).copied().unwrap_or(0);
-    if sequence >= next {
-        state.defer_admit.insert(ino, sequence.saturating_add(1));
-    }
-    if let Some(count) = state.defer_pending.get_mut(&ino) {
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            state.defer_pending.remove(&ino);
+    if let Some(turns) = state.deferred.get_mut(&ino) {
+        turns.pending.remove(&sequence);
+        if turns.pending.is_empty() {
+            state.deferred.remove(&ino);
         }
-    }
-    if state.defer_admit.get(&ino).copied().unwrap_or(0)
-        == state.defer_alloc.get(&ino).copied().unwrap_or(0)
-    {
-        state.defer_admit.remove(&ino);
-        state.defer_alloc.remove(&ino);
     }
 }
 
@@ -14243,6 +14235,174 @@ mod tests {
         }
         assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3, 4, 5]);
         assert!(core_lock(&core).pending_names.is_empty());
+    }
+
+    #[test]
+    fn writeback_merges_adjacent_ranges_but_preserves_holes_and_rpc_limits() {
+        let rig = SpillRig::new(2 * MAX_IO, 0, 1000);
+        let queue = &rig.queue;
+        let pause = queue.pause_sends(None).unwrap();
+        let mut model = vec![0; MAX_IO + 13];
+        let mut apply = |offset: usize, data: &[u8]| {
+            queue.enqueue(9, 90, offset as u64, 0, data).unwrap();
+            model[offset..offset + data.len()].copy_from_slice(data);
+        };
+        apply(0, &SpillRig::pattern(MAX_IO - 2));
+        apply(MAX_IO - 2, b"01234567");
+        apply(MAX_IO - 1, b"ABCD");
+        apply(4094, b"PAGE");
+        apply(MAX_IO + 9, b"tail");
+        assert_eq!(queue.stats().deduplicated_bytes, 8);
+        assert_eq!(queue.stats().queued_bytes, MAX_IO + 10);
+        assert_eq!(
+            queue.read_range(9, 0, MAX_IO + 6).unwrap(),
+            &model[..MAX_IO + 6]
+        );
+        assert!(queue.read_range(9, MAX_IO as u64 + 5, 5).is_none());
+        rig.open_gate();
+        drop(pause);
+        queue
+            .drain_all(Some(Instant::now() + Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(rig.image(model.len()), model);
+        let frames: Vec<_> = rig
+            .written
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, offset, bytes)| (*offset as usize, bytes.len()))
+            .collect();
+        assert_eq!(frames, [(0, MAX_IO), (MAX_IO, 6), (MAX_IO + 9, 4)]);
+        assert_eq!(queue.stats().queued_bytes, 0);
+    }
+
+    #[test]
+    fn writeback_late_results_preserve_newer_bytes_and_hold_close_until_final_ack() {
+        enum Event {
+            Write(u64, Vec<u8>, mpsc::Sender<Result<usize>>),
+            Close(u64),
+        }
+        struct ScriptedSink(mpsc::Sender<Event>);
+        impl WritebackSink for ScriptedSink {
+            fn write(&self, _: u64, _: u64, offset: u64, _: i32, data: &[u8]) -> Result<usize> {
+                let (ack, wait) = mpsc::channel();
+                self.0
+                    .send(Event::Write(offset, data.to_vec(), ack))
+                    .unwrap();
+                wait.recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_else(|_| Err(Error::new(libc::EIO, "missing test ack")))
+            }
+
+            fn close(&self, fh: u64) -> Result<()> {
+                self.0.send(Event::Close(fh)).unwrap();
+                Ok(())
+            }
+        }
+
+        let base = dtfs_proto_types::constants::CHUNK as u64 - 4;
+        for (first_ack, start, expected, retries) in [
+            (Ok(8), 2, &b"NEW"[..], 0),
+            (Ok(3), 2, &b"NEWfgh"[..], 0),
+            (Ok(0), 0, &b"abNEWfgh"[..], 1),
+            (
+                Err(Error::new(libc::EAGAIN, "pressure")),
+                0,
+                &b"abNEWfgh"[..],
+                1,
+            ),
+        ] {
+            let (tx, events) = mpsc::channel();
+            let queue = WritebackQueue::new(
+                Box::new(ScriptedSink(tx)),
+                WritebackConfig {
+                    pipeline: 1,
+                    flush_window: Duration::from_millis(1),
+                    ..WritebackConfig::default()
+                },
+            )
+            .unwrap();
+            let next = || events.recv_timeout(Duration::from_secs(1)).unwrap();
+            queue.enqueue(9, 90, base, 0, b"abcdefgh").unwrap();
+            let Event::Write(offset, data, ack) = next() else {
+                panic!("premature close")
+            };
+            assert_eq!((offset, data.as_slice()), (base, &b"abcdefgh"[..]));
+            queue.enqueue(9, 90, base + 2, 0, b"NEW").unwrap();
+            queue.close_after_drain(9, 90);
+            let (ranges, staged) = queue.pending_snapshot();
+            assert!(staged.is_empty());
+            let mut image = [0u8; 8];
+            for (offset, bytes) in &ranges[&9] {
+                let pos = (offset - base) as usize;
+                image[pos..pos + bytes.len()].copy_from_slice(bytes);
+            }
+            assert_eq!(&image, b"abNEWfgh");
+            let accepted = first_ack.as_ref().copied().unwrap_or(0);
+            ack.send(first_ack).unwrap();
+            let Event::Write(offset, data, ack) = next() else {
+                panic!("close overtook write")
+            };
+            assert_eq!((offset, data.as_slice()), (base + start, expected));
+            assert_eq!(queue.stats().pending_closes, 1);
+            assert_eq!(
+                queue.drain_inode(9, Some(Instant::now())).unwrap_err().code,
+                libc::ETIMEDOUT
+            );
+            ack.send(Ok(data.len())).unwrap();
+            assert!(matches!(next(), Event::Close(90)));
+            queue.drain_all(Some(Instant::now())).unwrap();
+            let stats = queue.stats();
+            assert_eq!(stats.queued_bytes, 0);
+            assert_eq!(stats.retries, retries);
+            assert_eq!(stats.frames, if accepted > 0 { 2 } else { 1 });
+            assert_eq!(stats.bytes, (accepted + expected.len()) as u64);
+        }
+    }
+
+    #[test]
+    fn writeback_cancelled_middle_turn_cannot_skip_an_older_writer() {
+        let rig = SpillRig::new(MAX_IO, 0, 20);
+        let queue = &rig.queue;
+        let pause = queue.pause_sends(None).unwrap();
+        queue.enqueue(8, 80, 0, 0, &vec![0; MAX_IO]).unwrap();
+        let defer = |data: &[u8]| match queue.enqueue_or_defer(9, 90, 0, 0, data) {
+            EnqueueOutcome::Deferred { payload, sequence } => (sequence, payload),
+            _ => panic!("all overlapping writes must wait for admission"),
+        };
+        let (first, old) = defer(b"old");
+        let (cancelled, _) = defer(b"bad");
+        let (early, new) = defer(b"new");
+        let (last, retry) = defer(b"end");
+        queue.abandon_deferred(9, cancelled);
+        rig.open_gate();
+        drop(pause);
+        queue
+            .drain_inode(8, Some(Instant::now() + Duration::from_secs(1)))
+            .unwrap();
+
+        // Space is now available, but the first worker has not run. A later
+        // worker can only time out, never acknowledge data the first will undo.
+        let pause = queue.pause_sends(None).unwrap();
+        let result = queue.enqueue_deferred(9, early, 90, 0, 0, new);
+        queue.enqueue_deferred(9, first, 90, 0, 0, old).unwrap();
+        assert_eq!(
+            result.map_err(|err| err.code),
+            Err(libc::EAGAIN),
+            "newer write overtook a live predecessor"
+        );
+        assert_eq!(queue.read_range(9, 0, 3).unwrap(), b"old");
+        // Both the abandoned and timed-out turns are now holes.
+        queue.enqueue_deferred(9, last, 90, 0, 0, retry).unwrap();
+        assert_eq!(queue.read_range(9, 0, 3).unwrap(), b"end");
+        assert!(matches!(
+            queue.enqueue_or_defer(9, 90, 3, 0, b"!"),
+            EnqueueOutcome::Admitted
+        ));
+        drop(pause);
+        queue
+            .drain_all(Some(Instant::now() + Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(rig.written.lock().unwrap()[1..], [(9, 0, b"end!".to_vec())]);
     }
 
     // P0: deferred writes (including FUSE_WRITE_CACHE under budget pressure)

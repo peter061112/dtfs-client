@@ -427,12 +427,20 @@ type PutFlightResult = std::result::Result<(), Error>;
 
 struct PutInflightMap {
     map: Mutex<HashMap<String, watch::Sender<Option<PutFlightResult>>>>,
+    /// Shared by all PUT batches. Separate from the I/O semaphore so
+    /// leaders can still acquire bucket and backend permits in order.
+    tasks: Arc<Semaphore>,
+    #[cfg(test)]
+    peak_batch_tasks: AtomicU64,
 }
 
 impl PutInflightMap {
-    fn new() -> Self {
+    fn new(max_concurrency: usize) -> Self {
         Self {
             map: Mutex::new(HashMap::new()),
+            tasks: Arc::new(Semaphore::new(max_concurrency)),
+            #[cfg(test)]
+            peak_batch_tasks: AtomicU64::new(0),
         }
     }
 }
@@ -774,8 +782,7 @@ impl BosPool {
         let pack_budget = pack_cache_budget(cfg.ram_read_bytes, cfg.pack_blob_cache_max_bytes);
         let rate_max_wait = Duration::from_secs(cfg.bos_timeout_secs.max(120));
         if let Some(dir) = local_override {
-            let root = PathBuf::from(dir);
-            fs::create_dir_all(&root)?;
+            let root = prepare_local_root(Path::new(dir))?;
             return Ok(Self {
                 mode: BackendMode::Local(root),
                 semaphore: Arc::new(Semaphore::new(effective_max_concurrency)),
@@ -784,7 +791,7 @@ impl BosPool {
                 metrics,
                 inflight: Arc::new(InflightMap::new()),
                 pack_inflight: Arc::new(InflightMap::new()),
-                put_inflight: Arc::new(PutInflightMap::new()),
+                put_inflight: Arc::new(PutInflightMap::new(effective_max_concurrency)),
                 pack_cache: Mutex::new(PackBlobCache::new(pack_budget)),
                 recent_range_packs: Mutex::new(VecDeque::new()),
                 drop_epoch: AtomicU64::new(0),
@@ -835,7 +842,7 @@ impl BosPool {
         max_concurrency: usize,
         metrics: Arc<Metrics>,
     ) -> Result<Self> {
-        fs::create_dir_all(&root)?;
+        let root = prepare_local_root(&root)?;
         let eff = max_concurrency.max(1);
         Ok(Self {
             mode: BackendMode::Local(root),
@@ -845,7 +852,7 @@ impl BosPool {
             metrics,
             inflight: Arc::new(InflightMap::new()),
             pack_inflight: Arc::new(InflightMap::new()),
-            put_inflight: Arc::new(PutInflightMap::new()),
+            put_inflight: Arc::new(PutInflightMap::new(eff)),
             pack_cache: Mutex::new(PackBlobCache::new(PACK_CACHE_MAX_BYTES)),
             recent_range_packs: Mutex::new(VecDeque::new()),
             drop_epoch: AtomicU64::new(0),
@@ -989,7 +996,7 @@ impl BosPool {
             metrics,
             inflight: Arc::new(InflightMap::new()),
             pack_inflight: Arc::new(InflightMap::new()),
-            put_inflight: Arc::new(PutInflightMap::new()),
+            put_inflight: Arc::new(PutInflightMap::new(eff_concurrency)),
             pack_cache: Mutex::new(PackBlobCache::new(PACK_CACHE_MAX_BYTES)),
             recent_range_packs: Mutex::new(VecDeque::new()),
             drop_epoch: AtomicU64::new(0),
@@ -1052,40 +1059,45 @@ impl BosPool {
     /// Concurrent uploads of identical content-addressed keys are coalesced
     /// via `put_inflight` so only the leader acquires a semaphore permit and
     /// hits BOS (preventing Baidu BOS HTTP 412 `Uploading conflict` errors).
+    ///
+    /// Bound live leader tasks across the pool and outstanding JoinSet
+    /// entries (including completed results) per batch to max_concurrency.
+    /// The caller's Vec and unsubmitted payloads still scale with input size.
+    /// Each concurrent caller may also have one pending admission or waiter.
     pub async fn put_packs_batch(self: &Arc<Self>, objects: Vec<PutObject>) -> Result<()> {
         if objects.is_empty() {
             return Ok(());
         }
+        let mut objects = objects.into_iter();
         let mut set = JoinSet::new();
-        for obj in objects {
-            let pool = Arc::clone(self);
-            set.spawn(async move { pool.put_one_with_retry(&obj).await });
-        }
         let mut first_err: Option<Error> = None;
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(Error::new(libc::EIO, format!("BOS put task failed: {e}")));
-                    }
+        loop {
+            while set.len() < self.max_concurrency {
+                let Some(obj) = objects.next() else { break };
+                if let Err(err) = self.enqueue_put(&mut set, obj).await {
+                    first_err.get_or_insert(err);
                 }
             }
+            let Some(joined) = set.join_next().await else { break };
+            let result = joined.unwrap_or_else(|e| {
+                Err(Error::new(libc::EIO, format!("BOS put task failed: {e}")))
+            });
+            if let Err(err) = result {
+                first_err.get_or_insert(err);
+            }
         }
-        if let Some(err) = first_err {
-            Err(err)
-        } else {
-            Ok(())
-        }
+        first_err.map_or(Ok(()), Err)
     }
 
-    async fn put_one_with_retry(&self, obj: &PutObject) -> Result<()> {
+    async fn enqueue_put(
+        self: &Arc<Self>,
+        set: &mut JoinSet<Result<()>>,
+        obj: PutObject,
+    ) -> Result<()> {
         safe_key(&obj.key)?;
+        // Elect before waiting for a task slot, even at concurrency one.
+        // The leader guard wakes subscribers on cancellation both before
+        // spawn and after ownership moves into the JoinSet task.
         let leader_or_waiter = {
             let mut guard = self
                 .put_inflight
@@ -1107,11 +1119,24 @@ impl BosPool {
         };
         match leader_or_waiter {
             Ok(leader) => {
-                let res = self.put_one_leader(obj).await;
-                leader.finish(res.clone());
-                res
+                let slot = self.put_inflight.tasks.clone().acquire_owned().await
+                    .map_err(|_| Error::new(libc::EIO, "BOS PUT task budget closed"))?;
+                let pool = Arc::clone(self);
+                set.spawn(async move {
+                    // Return the slot on task completion, never on join:
+                    // another caller might already be waiting to enqueue.
+                    let _slot = slot;
+                    let res = pool.put_one_leader(&obj).await;
+                    leader.finish(res.clone());
+                    res
+                });
+                #[cfg(test)]
+                self.put_inflight.peak_batch_tasks.fetch_max(set.len() as u64, Ordering::Relaxed);
+                Ok(())
             }
             Err(mut rx) => {
+                // A follower needs neither a task nor a backend permit.
+                drop(obj);
                 let waited = rx
                     .wait_for(|v| v.is_some())
                     .await
@@ -1133,17 +1158,14 @@ impl BosPool {
         }
         match &self.mode {
             BackendMode::Local(root) => {
-                let _permit = self
-                    .semaphore
-                    .acquire()
-                    .await
-                    .map_err(|_| Error::new(libc::EIO, "BOS semaphore closed"))?;
-                let path = root.join(&obj.key);
+                let root = root.clone();
+                let key = obj.key.clone();
                 let data = obj.data.clone();
                 let len = data.len() as u64;
-                tokio::task::spawn_blocking(move || local_atomic_write(&path, &data))
-                    .await
-                    .map_err(|e| Error::new(libc::EIO, format!("local put join: {e}")))??;
+                run_local_io(&self.semaphore, "put", move || {
+                    local_atomic_write(&root, &key, &data, File::sync_all)
+                })
+                .await?;
                 self.metrics
                     .bos_put_requests_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -1593,15 +1615,11 @@ impl BosPool {
         self.read_limiter.check_paused()?;
         let bytes = match &self.mode {
             BackendMode::Local(root) => {
-                let _permit = self
-                    .semaphore
-                    .acquire()
-                    .await
-                    .map_err(|_| Error::new(libc::EIO, "BOS semaphore closed"))?;
                 let path = root.join(key);
-                let bytes = tokio::task::spawn_blocking(move || local_read_full(&path, max_bytes))
-                    .await
-                    .map_err(|e| Error::new(libc::EIO, format!("local get join: {e}")))??;
+                let bytes = run_local_io(&self.semaphore, "get", move || {
+                    local_read_full(&path, max_bytes)
+                })
+                .await?;
                 self.metrics
                     .bos_get_requests_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -1666,16 +1684,11 @@ impl BosPool {
         self.read_limiter.check_paused()?;
         let bytes = match &self.mode {
             BackendMode::Local(root) => {
-                let _permit = self
-                    .semaphore
-                    .acquire()
-                    .await
-                    .map_err(|_| Error::new(libc::EIO, "BOS semaphore closed"))?;
                 let path = root.join(key);
-                let bytes =
-                    tokio::task::spawn_blocking(move || local_read_range(&path, offset, len))
-                        .await
-                        .map_err(|e| Error::new(libc::EIO, format!("local range join: {e}")))??;
+                let bytes = run_local_io(&self.semaphore, "range", move || {
+                    local_read_range(&path, offset, len)
+                })
+                .await?;
                 self.metrics
                     .bos_get_requests_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -2233,7 +2246,27 @@ fn build_signed_request(
 
 enum BoundedBodyError {
     TooLarge,
+    Allocation,
     Transport(reqwest::Error),
+}
+
+// Charging the final body length alone misses Vec's geometric growth for
+// chunked responses, especially a last chunk just beyond the current capacity.
+fn append_body_chunk(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    limit: usize,
+) -> std::result::Result<(), BoundedBodyError> {
+    let needed = buf.len().checked_add(chunk.len())
+        .filter(|n| *n <= limit)
+        .ok_or(BoundedBodyError::TooLarge)?;
+    if needed > buf.capacity() {
+        let target = needed.max(buf.capacity().saturating_mul(2)).min(limit);
+        buf.try_reserve_exact(target - buf.len())
+            .map_err(|_| BoundedBodyError::Allocation)?;
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// P1-07 (#3): stream response body chunks with a strict byte ceiling even when
@@ -2251,12 +2284,11 @@ async fn read_body_bounded(
     let init_cap = resp
         .content_length()
         .map_or(0, |cl| (cl as usize).min(max_bytes));
-    let mut buf = Vec::with_capacity(init_cap);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(init_cap)
+        .map_err(|_| BoundedBodyError::Allocation)?;
     while let Some(chunk) = resp.chunk().await.map_err(BoundedBodyError::Transport)? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(BoundedBodyError::TooLarge);
-        }
-        buf.extend_from_slice(&chunk);
+        append_body_chunk(&mut buf, &chunk, max_bytes)?;
     }
     Ok(buf)
 }
@@ -2555,6 +2587,9 @@ async fn s3_get_object(
         BoundedBodyError::TooLarge => {
             BosAttemptError::from(Error::new(libc::EFBIG, "BOS GET body exceeds max_bytes"))
         }
+        BoundedBodyError::Allocation => {
+            BosAttemptError::from(Error::new(libc::ENOMEM, "BOS GET buffer reservation failed"))
+        }
         BoundedBodyError::Transport(te) => classify_bos_transport_error("GET", "body read", &te),
     })?;
     if let Some((_, len)) = range {
@@ -2568,7 +2603,61 @@ async fn s3_get_object(
     Ok(body)
 }
 
-fn local_atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+// Dropping the async caller does not stop a blocking syscall. Charge queued
+// and running operations until the actual worker releases its buffers.
+async fn run_local_io<T: Send + 'static>(
+    semaphore: &Arc<Semaphore>,
+    operation: &'static str,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let permit = Arc::clone(semaphore)
+        .acquire_owned()
+        .await
+        .map_err(|_| Error::new(libc::EIO, "BOS semaphore closed"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|e| Error::new(libc::EIO, format!("local {operation} join: {e}")))?
+}
+
+fn sync_local_dirs(
+    leaf: &Path,
+    through: &Path,
+    mut sync: impl FnMut(&File) -> std::io::Result<()>,
+) -> Result<()> {
+    for dir in leaf.ancestors() {
+        sync(&File::open(dir)?)?;
+        if dir == through {
+            return Ok(());
+        }
+    }
+    Err(Error::new(libc::EINVAL, "invalid local object directory"))
+}
+
+fn prepare_local_root(path: &Path) -> Result<PathBuf> {
+    let root = std::path::absolute(path)?;
+    if !root.is_dir() {
+        let existing = root
+            .ancestors()
+            .find(|dir| dir.is_dir())
+            .ok_or_else(|| Error::new(libc::ENOENT, "missing local backend ancestor"))?;
+        fs::create_dir_all(&root)?;
+        sync_local_dirs(&root, existing, File::sync_all)?;
+    }
+    Ok(root)
+}
+
+fn local_atomic_write(
+    root: &Path,
+    key: &str,
+    data: &[u8],
+    mut sync: impl FnMut(&File) -> std::io::Result<()>,
+) -> Result<()> {
+    // The metadata server has no dirty-data flag for client-direct writes.
+    // Its checkpoint may reference this object as soon as the PUT succeeds.
+    let path = root.join(key);
     let parent = path
         .parent()
         .ok_or_else(|| Error::new(libc::EINVAL, "no parent dir"))?;
@@ -2581,44 +2670,249 @@ fn local_atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
     let res = (|| -> Result<()> {
         f.write_all(data)?;
-        fs::rename(&tmp, path)?;
+        sync(&f)?;
+        fs::rename(&tmp, &path)?;
         Ok(())
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    res
+    res?;
+    // Also cover a freshly created prefix, even if another writer won the
+    // mkdir race. A failed directory sync leaves a complete but unconfirmed
+    // object in place. A retry must sync the whole path again.
+    sync_local_dirs(parent, root, sync)
 }
 
 fn local_read_full(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     let mut f = File::open(path)?;
-    let meta = f.metadata()?;
-    if meta.len() > max_bytes as u64 {
+    let size = f.metadata()?.len();
+    if size > max_bytes as u64 {
         return Err(Error::new(libc::EFBIG, "local BOS object exceeds bound"));
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    f.read_to_end(&mut buf)?;
+    let buf = read_local_exact(&mut f, size as usize)?;
+    // Detect a change after stat without allowing read_to_end to grow.
+    let mut extra = [0u8; 1];
+    if f.read(&mut extra)? != 0 {
+        return Err(Error::new(libc::EFBIG, "local BOS object grew during read"));
+    }
+    Ok(buf)
+}
+
+fn read_local_exact(reader: &mut impl Read, len: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| Error::new(libc::ENOMEM, "local BOS buffer reservation failed"))?;
+    buf.resize(len, 0);
+    reader.read_exact(&mut buf)?;
     Ok(buf)
 }
 
 fn local_read_range(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>> {
     let mut f = File::open(path)?;
     let size = f.metadata()?.len();
-    if offset + (len as u64) > size {
+    if offset.checked_add(len as u64).is_none_or(|end| end > size) {
         return Err(Error::new(libc::EIO, "local BOS range out of bounds"));
     }
     f.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; len];
-    f.read_exact(&mut buf)?;
-    Ok(buf)
+    read_local_exact(&mut f, len)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn local_and_chunked_read_buffers_respect_the_admitted_maximum() {
+        let mut body = Vec::new();
+        for len in [1, 1024, 3071, 1] {
+            assert!(append_body_chunk(&mut body, &vec![9; len], 4097).is_ok());
+            assert!(body.capacity() <= 4097);
+        }
+        assert!(matches!(
+            append_body_chunk(&mut body, b"x", 4097),
+            Err(BoundedBodyError::TooLarge)
+        ));
+        assert_eq!(body.len(), 4097);
+        assert_eq!(read_local_exact(&mut body.as_slice(), 4097).unwrap(), body);
+        assert!(read_local_exact(&mut body.as_slice(), 4098).is_err());
+        assert_eq!(
+            read_local_exact(&mut body.as_slice(), usize::MAX).unwrap_err().code,
+            libc::ENOMEM
+        );
+    }
+
+    #[tokio::test]
+    async fn put_task_budget_coalesces_and_drains_after_failure_and_cancellation() {
+        fn object(n: u32) -> PutObject {
+            let data = Bytes::from(n.to_le_bytes().to_vec());
+            let sha256 = sha256_hex(&data);
+            PutObject { key: format!("group-packs/{sha256}"), sha256, data }
+        }
+        async fn until(mut condition: impl FnMut() -> bool) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !condition() {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("PUT scheduling stalled");
+        }
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-put-window-{}-{}", std::process::id(), LOCAL_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let metrics = Arc::new(Metrics::default());
+        let pool = Arc::new(BosPool::new_local(root.clone(), 2, metrics.clone()).unwrap());
+        let put = |batch| {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.put_packs_batch(batch).await })
+        };
+        let flights = &pool.put_inflight;
+        let attached = |n| flights.map.lock().unwrap().get(&object(n).key)
+            .is_some_and(|tx| tx.receiver_count() > 0);
+        // Zero *available* backend permits must not reduce the task window
+        // to zero. Keep both slots occupied until the cancellation checks.
+        let hold = pool.semaphore.acquire_many(2).await.unwrap();
+        let mut batch: Vec<_> = (0..32).map(object).collect();
+        batch.insert(2, PutObject { key: "../bad".into(), ..object(100) });
+        // Backend error in a subsequent wave must not skip the tail either.
+        fs::write(root.join("blocked"), b"file").unwrap();
+        batch.insert(5, PutObject { key: "blocked/key".into(), ..object(101) });
+        let first = put(batch);
+        until(|| flights.tasks.available_permits() == 0).await;
+        assert_eq!(flights.map.lock().unwrap().len(), 2);
+        let subscriber = put(vec![object(0)]);
+        until(|| attached(0)).await;
+        let queued = put(vec![object(99)]);
+        until(|| flights.map.lock().unwrap().contains_key(&object(99).key)).await;
+        let waiting = put(vec![object(99)]);
+        until(|| attached(99)).await;
+        queued.abort();
+        assert!(queued.await.unwrap_err().is_cancelled());
+        assert_eq!(waiting.await.unwrap().unwrap_err().code, libc::EIO);
+        assert_eq!(flights.map.lock().unwrap().len(), 2);
+        let second = put((32..40).map(object).collect());
+        until(|| flights.map.lock().unwrap().len() == 3).await;
+        drop(hold);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            assert_eq!(first.await.unwrap().unwrap_err().code, libc::EINVAL);
+            subscriber.await.unwrap().unwrap();
+            second.await.unwrap().unwrap();
+        }).await.unwrap();
+        assert_eq!(flights.peak_batch_tasks.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.bos_put_requests_total.load(Ordering::Relaxed), 40);
+        for n in 0..40 {
+            let obj = object(n);
+            assert_eq!(fs::read(root.join(obj.key)).unwrap(), obj.data);
+        }
+
+        // Aborting a caller also aborts its already-spawned leader and
+        // signals all watch subscribers without needing a free I/O permit.
+        let hold = pool.semaphore.acquire_many(2).await.unwrap();
+        let running = put(vec![object(99)]);
+        until(|| flights.tasks.available_permits() == 1).await;
+        let waiting = put(vec![object(99)]);
+        until(|| attached(99)).await;
+        running.abort();
+        assert!(running.await.unwrap_err().is_cancelled());
+        let error = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await.unwrap().unwrap().unwrap_err();
+        assert_eq!(error.code, libc::EIO);
+        until(|| flights.tasks.available_permits() == 2).await;
+        assert!(flights.map.lock().unwrap().is_empty());
+        assert!(!root.join(object(99).key).exists());
+        drop(hold);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_local_io_keeps_its_slot_until_worker_exit() {
+        let slots = Arc::new(Semaphore::new(1));
+        let worker_slots = Arc::clone(&slots);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            run_local_io(&worker_slots, "test", move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+            .await
+        });
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(slots.try_acquire().is_err());
+        release.send(()).unwrap();
+        let permit = tokio::time::timeout(Duration::from_secs(5), slots.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(permit);
+        assert_eq!(slots.available_permits(), 1);
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn local_put_syncs_before_rename_and_retries_unconfirmed_directories() {
+        let base = std::env::temp_dir().join(format!(
+            "dtfs-bospool-sync-{}-{}",
+            std::process::id(),
+            LOCAL_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let root = base.join("new/backend");
+        let metrics = Arc::new(Metrics::default());
+        let pool = Arc::new(BosPool::new_local(root.clone(), 1, metrics.clone()).unwrap());
+        let payload = b"complete";
+        let digest = sha256_hex(payload);
+        let key = format!("group-packs/{digest}");
+        let path = root.join(&key);
+        let object = PutObject {
+            key: key.clone(),
+            sha256: digest,
+            data: Bytes::from_static(payload),
+        };
+        let prefix = path.parent().unwrap();
+        fs::write(prefix, b"not a directory").unwrap();
+        assert!(pool.put_packs_batch(vec![object.clone()]).await.is_err());
+        assert_eq!(metrics.bos_put_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.bos_put_bytes_total.load(Ordering::Relaxed), 0);
+        fs::remove_file(prefix).unwrap();
+
+        let error = local_atomic_write(&root, &key, payload, |file| {
+            assert!(file.metadata()?.is_file());
+            assert!(!path.exists());
+            Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, libc::ENOSPC);
+        assert_eq!(fs::read_dir(prefix).unwrap().count(), 0);
+
+        let mut calls = 0;
+        let error = local_atomic_write(&root, &key, payload, |file| {
+            calls += 1;
+            if calls == 1 {
+                assert!(file.metadata()?.is_file());
+                assert!(!path.exists());
+            } else {
+                assert!(file.metadata()?.is_dir());
+                assert_eq!(fs::read(&path)?, payload);
+            }
+            if calls == 3 {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            file.sync_all()
+        })
+        .unwrap_err();
+        assert_eq!(error.code, libc::EIO);
+        assert_eq!(calls, 3);
+        assert_eq!(fs::read(&path).unwrap(), payload);
+        pool.put_packs_batch(vec![object]).await.unwrap();
+        assert_eq!(metrics.bos_put_requests_total.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.bos_put_bytes_total.load(Ordering::Relaxed), payload.len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), payload);
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     #[tokio::test]
     async fn verify_sem_bounds_sha256_blocking_verification_to_parallelism_permits() {

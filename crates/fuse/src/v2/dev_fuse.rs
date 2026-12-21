@@ -31,7 +31,7 @@ use super::uring::{
     IORING_FEAT_SINGLE_MMAP, IORING_OFF_CQ_RING, IORING_OFF_SQES, IORING_OFF_SQ_RING,
     IORING_OP_POLL_ADD, IORING_OP_READ, IORING_OP_WRITE, IORING_REGISTER_FILES,
     IORING_SETUP_COOP_TASKRUN, IORING_SETUP_DEFER_TASKRUN, IORING_SETUP_SINGLE_ISSUER,
-    IOSQE_CQE_SKIP_SUCCESS, IOSQE_FIXED_FILE, IOSQE_IO_LINK,
+    IOSQE_FIXED_FILE, IOSQE_IO_LINK,
 };
 use bytes::Bytes;
 use std::ffi::CString;
@@ -41,14 +41,69 @@ use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 
+
 const DESTROY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const LARGE_FRAME_POOL_THRESHOLD: usize = 8192;
 const DEFAULT_BUF_POOL_MAX: usize = 48;
+const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = 256;
+const MAX_INFLIGHT_FRAME_BYTES: usize = 128 * 1024 * 1024;
+const MAX_INFLIGHT_CLEANUP_REQUESTS: usize = 64;
+const SMALL_METADATA_CHARGE: usize = 32 * 1024;
+const DIRECTORY_HANDLER_ALLOWANCE: usize = 512 * 1024;
+// One atomic word admits both resources. The low 32 bits hold bytes.
+const ONE_FOREGROUND_TASK: u64 = 1 << 32;
+const IORING_FEAT_POLL_32BITS: u32 = 1 << 6;
+#[cfg(test)]
+const IORING_FEAT_CQE_SKIP: u32 = 1 << 11;
+
+fn dev_fuse_poll_flags(features: u32) -> Result<u8, i32> {
+    if features & IORING_FEAT_POLL_32BITS == 0 {
+        return Err(libc::EOPNOTSUPP);
+    }
+    Ok(IOSQE_FIXED_FILE | IOSQE_IO_LINK)
+}
+
+fn inflight_request_limit(requested: usize, frame_bytes: usize) -> usize {
+    requested.clamp(1, DEFAULT_MAX_INFLIGHT_REQUESTS).min(
+        (MAX_INFLIGHT_FRAME_BYTES / frame_bytes.max(1)).max(1),
+    )
+}
+
+fn session_frame_bytes(caps: &NegotiatedCaps) -> usize {
+    (caps.max_write as usize)
+        .saturating_add(system_page_size().saturating_mul(2))
+        .max(FUSE_MIN_READ_BUFFER)
+}
+
+/// Share the exact frame budget between the INIT response and both classic
+/// transports. A cached WRITE has no application caller left to retry it.
+/// Leave room for replies whose guards have not retired yet, even when all
+/// foreground slots are taken. Never raise the configured kernel thresholds.
+fn session_limits(
+    caps: &mut NegotiatedCaps,
+    max_inflight: usize,
+) -> (usize, usize) {
+    let frame = session_frame_bytes(caps);
+    let total = inflight_request_limit(max_inflight, frame);
+    let reserved = if caps.writeback_cache {
+        (total / 2).min(usize::from(caps.max_background).saturating_mul(2))
+    } else {
+        0
+    };
+    let background = if reserved > 0 { reserved } else { total };
+    caps.max_background = caps.max_background.min((background * 3 / 4).max(1) as u16);
+    caps.congestion_threshold = caps.congestion_threshold.min((caps.max_background * 3 / 4).max(1));
+    (total, reserved)
+}
+
+fn is_cleanup_request(opcode: u32) -> bool {
+    matches!(opcode, FUSE_RELEASE | FUSE_RELEASEDIR | FUSE_FLUSH | FUSE_FSYNC | FUSE_FSYNCDIR | FUSE_SYNCFS)
+}
 
 #[inline]
 fn recommended_buf_pool_max(max_background: u16, num_workers: usize) -> usize {
@@ -1345,6 +1400,9 @@ pub struct FuseSessionConfig {
     pub splice_read_enabled: bool,
     /// Maximum reusable splice pipes cached in the pool.
     pub splice_pipe_pool_size: usize,
+    /// Ordinary asynchronous requests admitted before allocating their owned frames.
+    /// Clamped to 1..=256 with a separate 128 MiB frame budget. Cleanup has 64 slots.
+    pub max_inflight_requests: usize,
 }
 
 impl Default for FuseSessionConfig {
@@ -1359,19 +1417,40 @@ impl Default for FuseSessionConfig {
             io_uring_queue_depth: 64,
             splice_read_enabled: true,
             splice_pipe_pool_size: 64,
+            max_inflight_requests: DEFAULT_MAX_INFLIGHT_REQUESTS,
         }
     }
 }
 
 /// Native multi-queue Linux 6.0–6.18+ FUSE session runner.
 pub struct FuseSession {
+    dedicated_mount_process: bool,
     cfg: FuseSessionConfig,
     metrics: Arc<FuseV2Metrics>,
 }
 
 impl FuseSession {
     pub fn new(cfg: FuseSessionConfig, metrics: Arc<FuseV2Metrics>) -> Self {
-        Self { cfg, metrics }
+        Self { cfg, metrics, dedicated_mount_process: false }
+    }
+
+    pub(crate) fn for_mount_daemon(cfg: FuseSessionConfig, metrics: Arc<FuseV2Metrics>) -> Self {
+        Self { cfg, metrics, dedicated_mount_process: true }
+    }
+
+    fn classic_ring_enabled(&self) -> bool {
+        self.dedicated_mount_process && self.cfg.io_uring_enabled
+    }
+
+    /// Never opt a shared library process or an io_uring fallback into polling.
+    fn reader_poll_interval(&self, value: Option<&str>) -> Option<Duration> {
+        if !self.dedicated_mount_process || self.cfg.num_workers != 1 || self.cfg.io_uring_enabled {
+            return None;
+        }
+        match value?.trim().as_bytes() {
+            [us @ b'1'..=b'8'] => Some(Duration::from_micros(u64::from(*us - b'0'))),
+            _ => None,
+        }
     }
 
     pub fn metrics(&self) -> &Arc<FuseV2Metrics> {
@@ -1474,11 +1553,12 @@ impl FuseSession {
         };
 
         // Phase 1: Synchronous FUSE_INIT handshake on master fd.
-        let caps = {
+        let (caps, request_limit, writeback_limit) = {
             let _init_tid_guard = WorkerTidGuard::register(worker_tids.clone());
             perform_fuse_init(
                 master_fd_owned.as_raw_fd(),
                 &self.cfg.init,
+                self.cfg.max_inflight_requests,
                 &self.metrics,
                 &force_exit,
             )?
@@ -1491,7 +1571,18 @@ impl FuseSession {
         handler.init_done(&caps, notifier);
 
         let destroyed = Arc::new(AtomicBool::new(false));
-        let inflight = Arc::new(InflightTracker::new());
+        let inflight = Arc::new(InflightTracker::with_budget(
+            self.cfg.max_inflight_requests, writeback_limit, session_frame_bytes(&caps),
+        ));
+        self.metrics.request_inflight_limit.store(
+            (inflight.request_limit + writeback_limit) as u64, Ordering::Relaxed,
+        );
+        self.metrics.request_full_frame_limit.store(request_limit as u64, Ordering::Relaxed);
+        self.metrics.request_foreground_bytes_limit.store(
+            inflight.foreground_bytes_limit as u64, Ordering::Relaxed,
+        );
+        self.metrics.request_writeback_reserve.store(writeback_limit as u64, Ordering::Relaxed);
+        self.metrics.request_cleanup_limit.store(MAX_INFLIGHT_CLEANUP_REQUESTS as u64, Ordering::Relaxed);
 
         // Phase 2: Attempt Linux 6.14+ FUSE_OVER_IO_URING if negotiated and enabled.
         let mut ran_uring = false;
@@ -1524,7 +1615,7 @@ impl FuseSession {
         }
 
         // Phase 3: Multi-queue FUSE_DEV_IOC_CLONE reader threads using per-worker
-        //          `DevFuseUring` (Linux 6.0–6.13 batched `io_uring` + `EPOLLEXCLUSIVE`)
+        //          `DevFuseUring` (Linux 5.15+ batched `io_uring` + `EPOLLEXCLUSIVE`)
         //          with transparent fallback to blocking `worker_read_loop` + `SIGUSR2`,
         //          inline sync fast path, and zero-copy pooled Tokio async dispatch.
         if !ran_uring {
@@ -1553,15 +1644,15 @@ impl FuseSession {
             self.metrics.fuse_cap_io_uring.store(0, Ordering::Relaxed);
 
             let caps_arc = Arc::new(caps.clone());
-            let page_size = system_page_size();
-            let buf_size = (caps.max_write as usize)
-                .saturating_add(page_size.saturating_mul(2))
-                .max(FUSE_MIN_READ_BUFFER);
+            let buf_size = session_frame_bytes(&caps);
             let buf_pool = Arc::new(BufPool::new(recommended_buf_pool_max(
                 caps.max_background,
                 num_workers,
             )));
-            let use_dev_fuse_uring = self.cfg.io_uring_enabled;
+            let use_dev_fuse_uring = self.classic_ring_enabled();
+            let poll_interval = self.reader_poll_interval(
+                std::env::var("DTFS_FUSE_READER_POLL_US").ok().as_deref(),
+            );
 
             let (init_tx, init_rx) = std::sync::mpsc::channel::<bool>();
             let mut joins = Vec::with_capacity(worker_fds.len());
@@ -1591,19 +1682,26 @@ impl FuseSession {
                                 if let Ok(ring) =
                                     try_init_dev_fuse_uring(wfd.as_raw_fd(), wake_fd.as_raw_fd())
                                 {
+                                    let _reader =
+                                        super::metrics::LiveReader::enter(&m.dev_fuse_uring_workers);
                                     let _ = tx.send(true);
                                     drop(tx);
                                     worker_uring_dev_fuse_loop(
-                                        ring, wfd, wake_fd, buf_size, c, h, m, p, r, d, inf, fe,
-                                        pool,
+                                        ring, wfd, wake_fd, buf_size, c, h, Arc::clone(&m),
+                                        p, r, d, inf, fe, pool,
                                     );
                                     return;
                                 }
                             }
                         }
+                        let _reader =
+                            super::metrics::LiveReader::enter(&m.dev_fuse_blocking_workers);
                         let _ = tx.send(false);
                         drop(tx);
-                        worker_read_loop(wfd, buf_size, c, h, m, p, r, d, inf, fe, tids, pool);
+                        worker_read_loop_with_poll(
+                            wfd, buf_size, c, h, Arc::clone(&m), p, r, d, inf, fe, tids, pool,
+                            poll_interval,
+                        );
                     }) {
                     Ok(jh) => joins.push(jh),
                     Err(e) => {
@@ -1658,6 +1756,10 @@ impl FuseSession {
                 let _ = jh.join();
             }
 
+            if uring_active > 0 {
+                eprintln!("dtfs-fuse classic workers after join={}",
+                          self.metrics.dev_fuse_uring_workers.load(Ordering::Acquire));
+            }
             rt.block_on(inflight.drain(DESTROY_DRAIN_TIMEOUT));
         }
 
@@ -1684,22 +1786,172 @@ impl Drop for WatcherGuard {
 /// active handlers (with a bounded timeout) before tearing down shared state.
 struct InflightTracker {
     count: AtomicUsize,
+    foreground: AtomicU64,
+    frame_bytes: usize,
+    foreground_bytes_limit: usize,
+    writeback: AtomicUsize,
+    writeback_limit: usize,
+    cleanup: AtomicUsize,
+    request_limit: usize,
     zero: Notify,
 }
 
 impl InflightTracker {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_limit(DEFAULT_MAX_INFLIGHT_REQUESTS)
+    }
+
+    #[cfg(test)]
+    fn with_limit(request_limit: usize) -> Self {
+        Self::with_reserve(request_limit, 0)
+    }
+
+    #[cfg(test)]
+    fn with_reserve(request_limit: usize, writeback_limit: usize) -> Self {
+        Self::with_budget(request_limit, writeback_limit, 1024 * 1024 + 8192)
+    }
+
+    fn with_budget(request_limit: usize, writeback_limit: usize, frame_bytes: usize) -> Self {
+        let total = request_limit.clamp(1, DEFAULT_MAX_INFLIGHT_REQUESTS);
+        let writeback_limit = writeback_limit.min(total / 2);
+        let foreground_bytes_limit = MAX_INFLIGHT_FRAME_BYTES - writeback_limit * frame_bytes;
         Self {
             count: AtomicUsize::new(0),
+            foreground: AtomicU64::new(0),
+            frame_bytes,
+            foreground_bytes_limit,
+            writeback: AtomicUsize::new(0),
+            writeback_limit,
+            cleanup: AtomicUsize::new(0),
+            request_limit: total - writeback_limit,
             zero: Notify::new(),
         }
     }
 
+    #[cfg(test)]
     fn enter(self: &Arc<Self>) -> InflightGuard {
-        self.count.fetch_add(1, Ordering::AcqRel);
-        InflightGuard {
-            tracker: Arc::clone(self),
+        self.try_enter(FUSE_READ).expect("test request admission")
+    }
+
+    #[cfg(test)]
+    fn try_enter(self: &Arc<Self>, opcode: u32) -> Option<InflightGuard> {
+        self.admit(opcode, &[])
+    }
+
+    #[cfg(test)]
+    fn admit(self: &Arc<Self>, opcode: u32, body: &[u8]) -> Option<InflightGuard> {
+        self.admit_frame(opcode, body, size_of::<FuseInHeader>() + body.len(), &FuseV2Metrics::new())
+    }
+
+    /// A pooled request borrows a full read buffer even if its parsed body
+    /// is tiny (e.g. extensions). READ and WRITE keep their full frame charge.
+    /// For directory misses, budget a ListCookie page plus the reply, vector
+    /// growth, pending references and rollback. The handler allowance is a
+    /// scheduling weight, not an upper bound on allocator or RPC memory.
+    fn foreground_charge(
+        &self,
+        opcode: u32,
+        body: &[u8],
+        wire_len: usize,
+        metrics: &FuseV2Metrics,
+    ) -> usize {
+        let full = self.frame_bytes;
+        let pooled = wire_len > LARGE_FRAME_POOL_THRESHOLD;
+        match opcode {
+            FUSE_READ | FUSE_READDIR | FUSE_READDIRPLUS => {
+                let Ok((req, _)) = read_struct::<FuseReadIn>(body) else { return full };
+                let size = req.size as usize;
+                if opcode == FUSE_READDIRPLUS {
+                    metrics.request_readdirplus_max_size.fetch_max(size as u64, Ordering::Relaxed);
+                }
+                // Preserve the old full-frame concurrency for negotiated sizes.
+                // An oversized declared reply must still fit the byte budget.
+                let reply = size.saturating_add(LARGE_FRAME_POOL_THRESHOLD);
+                if pooled || opcode == FUSE_READ {
+                    return full.max(reply);
+                }
+                let weight = DIRECTORY_HANDLER_ALLOWANCE
+                    .saturating_add(LARGE_FRAME_POOL_THRESHOLD)
+                    .saturating_add(size.saturating_mul(4));
+                weight.min(full).max(reply)
+            }
+            FUSE_LOOKUP | FUSE_GETATTR | FUSE_STATX | FUSE_ACCESS | FUSE_STATFS | FUSE_OPENDIR
+                if !pooled => SMALL_METADATA_CHARGE.min(full),
+            _ => full,
         }
+    }
+
+    fn admit_frame(
+        self: &Arc<Self>,
+        opcode: u32,
+        body: &[u8],
+        wire_len: usize,
+        metrics: &FuseV2Metrics,
+    ) -> Option<InflightGuard> {
+        if is_cleanup_request(opcode) {
+            return self.try_cleanup();
+        }
+        if opcode == FUSE_WRITE && self.writeback_limit != 0
+            && read_struct::<FuseWriteIn>(body).is_ok_and(|(w, _)|
+                w.write_flags & super::abi::FUSE_WRITE_CACHE != 0)
+        {
+            if let Some(guard) = self.acquire(&self.writeback, self.writeback_limit, Slot::Writeback) {
+                return Some(guard);
+            }
+        }
+        let charge = self.foreground_charge(opcode, body, wire_len, metrics);
+        let delta = ONE_FOREGROUND_TASK + charge as u64;
+        let old = self.foreground.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            let tasks = (state >> 32) as usize;
+            let used = state as u32 as usize;
+            (tasks < self.request_limit && charge <= self.foreground_bytes_limit - used)
+                .then_some(state + delta)
+        });
+        let next = match old {
+            Ok(previous) => previous + delta,
+            Err(state) => {
+                let reason = if (state >> 32) as usize >= self.request_limit {
+                    &metrics.request_task_rejects_total
+                } else {
+                    &metrics.request_byte_rejects_total
+                };
+                reason.fetch_add(1, Ordering::Relaxed);
+                if opcode == FUSE_READDIRPLUS {
+                    metrics.request_readdirplus_rejects_total.fetch_add(1, Ordering::Relaxed);
+                }
+                return None;
+            }
+        };
+        self.count.fetch_add(1, Ordering::AcqRel);
+        metrics.request_foreground_peak.fetch_max(next >> 32, Ordering::Relaxed);
+        metrics.request_foreground_bytes_peak.fetch_max(next as u32 as u64, Ordering::Relaxed);
+        if opcode == FUSE_READDIRPLUS && charge < self.frame_bytes {
+            metrics.request_readdirplus_discounted_total.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(InflightGuard { tracker: Arc::clone(self), slot: Slot::Request(delta) })
+    }
+
+    fn try_cleanup(self: &Arc<Self>) -> Option<InflightGuard> {
+        self.acquire(&self.cleanup, MAX_INFLIGHT_CLEANUP_REQUESTS, Slot::Cleanup)
+    }
+
+    fn acquire(self: &Arc<Self>, counter: &AtomicUsize, limit: usize, slot: Slot) -> Option<InflightGuard> {
+        counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < limit).then_some(n + 1)
+        }).ok()?;
+        self.count.fetch_add(1, Ordering::AcqRel);
+        Some(InflightGuard {
+            tracker: Arc::clone(self),
+            slot,
+        })
+    }
+
+    /// Only reader threads use this fallback, so at most num_workers (<=32)
+    /// exist. Include them in drain without consuming another reserved slot.
+    fn enter_inline(self: &Arc<Self>) -> InflightGuard {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        InflightGuard { tracker: Arc::clone(self), slot: Slot::Inline }
     }
 
     async fn drain(&self, timeout: Duration) {
@@ -1720,16 +1972,91 @@ impl InflightTracker {
     }
 }
 
+enum Slot {
+    Request(u64),
+    Writeback,
+    Cleanup,
+    Inline,
+}
+
 struct InflightGuard {
     tracker: Arc<InflightTracker>,
+    slot: Slot,
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
+        match self.slot {
+            Slot::Request(delta) => { self.tracker.foreground.fetch_sub(delta, Ordering::AcqRel); }
+            Slot::Writeback => { self.tracker.writeback.fetch_sub(1, Ordering::AcqRel); }
+            Slot::Cleanup => { self.tracker.cleanup.fetch_sub(1, Ordering::AcqRel); }
+            Slot::Inline => {}
+        }
         if self.tracker.count.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.tracker.zero.notify_waiters();
         }
     }
+}
+
+/// Cleanup uses its own fixed-size reserve. Keep only the bytes its
+/// decoder consumes, including on the inline fallback for a full reserve.
+fn copy_request_body(opcode: u32, body: &[u8]) -> Bytes {
+    let len = match opcode {
+        FUSE_RELEASE | FUSE_RELEASEDIR => size_of::<FuseReleaseIn>(),
+        FUSE_FLUSH => size_of::<FuseFlushIn>(),
+        FUSE_FSYNC | FUSE_FSYNCDIR => size_of::<FuseFsyncIn>(),
+        FUSE_SYNCFS => 0,
+        _ => body.len(),
+    };
+    Bytes::copy_from_slice(&body[..body.len().min(len)])
+}
+
+/// Admit before copying a frame or spawning a task. Kernel max_background does
+/// not bound foreground callers, and a bounded recycling pool does not bound
+/// checked-out frames. Never wait for a work slot on a reader: it must remain
+/// able to consume FORGET/INTERRUPT and release handles under data-path pressure.
+#[allow(clippy::too_many_arguments)]
+fn admit_async_request<H: FuseHandler + 'static>(
+    hdr: FuseInHeader,
+    wire_len: usize,
+    body: &[u8],
+    dev_fd: &Arc<OwnedFd>,
+    caps: &Arc<NegotiatedCaps>,
+    handler: &Arc<H>,
+    metrics: &Arc<FuseV2Metrics>,
+    pipes: &Arc<SplicePipePool>,
+    rt: &tokio::runtime::Handle,
+    inflight: &Arc<InflightTracker>,
+) -> Option<InflightGuard> {
+    if let Some(guard) = inflight.admit_frame(hdr.opcode, body, wire_len, metrics) {
+        return Some(guard);
+    }
+    if is_cleanup_request(hdr.opcode) {
+        // A separate, bounded cleanup reserve remains usable when work slots are
+        // full. If even it is exhausted, finish on this reader (at most 32 extra
+        // requests); never enqueue unlimited cleanup futures. Do not introduce
+        // cancellation here: RELEASE owns a removed handle across awaits and
+        // must finish returning its inode references and remote file handle.
+        metrics.request_cleanup_inline_total.fetch_add(1, Ordering::Relaxed);
+        let _inflight_guard = inflight.enter_inline();
+        let sender = FuseReplySender {
+            dev_fd: Arc::clone(dev_fd),
+            unique: hdr.unique,
+            splice_write: caps.splice_write,
+            splice_move: caps.splice_move,
+            pipes: Arc::clone(pipes),
+            metrics: Arc::clone(metrics),
+        };
+        rt.block_on(dispatch_async_request(
+            hdr, copy_request_body(hdr.opcode, body), Arc::clone(caps),
+            Arc::clone(handler), sender, Arc::clone(metrics),
+        ));
+    } else {
+        metrics.request_admission_rejects_total.fetch_add(1, Ordering::Relaxed);
+        metrics.record_op(hdr.opcode, 0, true);
+        let _ = reply_err_fd(dev_fd.as_raw_fd(), hdr.unique, libc::ENOMEM);
+    }
+    None
 }
 
 /// Ensures that if an async FUSE request handler panics or is cancelled before
@@ -1804,9 +2131,10 @@ pub fn clone_fuse_dev_fd(master_fd: RawFd) -> io::Result<OwnedFd> {
 fn perform_fuse_init(
     master_fd: RawFd,
     init_cfg: &FuseInitConfig,
+    max_inflight: usize,
     metrics: &FuseV2Metrics,
     force_exit: &AtomicBool,
-) -> io::Result<NegotiatedCaps> {
+) -> io::Result<(NegotiatedCaps, usize, usize)> {
     let init_buf_len = FUSE_MIN_READ_BUFFER.max(system_page_size().saturating_mul(2));
     let mut buf = vec![0u8; init_buf_len];
     let n = loop {
@@ -1852,7 +2180,7 @@ fn perform_fuse_init(
 
     let started = Instant::now();
     let init_in = FuseInitIn::parse(body).map_err(io::Error::from_raw_os_error)?;
-    let (init_out, out_len, caps) = match negotiate_init(&init_in, init_cfg) {
+    let (mut init_out, out_len, mut caps) = match negotiate_init(&init_in, init_cfg) {
         Ok(res) => res,
         Err(errno) => {
             let err_hdr = FuseOutHeader {
@@ -1865,6 +2193,12 @@ fn perform_fuse_init(
         }
     };
 
+    if session_frame_bytes(&caps) > MAX_INFLIGHT_FRAME_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "FUSE frame exceeds session budget"));
+    }
+    let (limit, reserve) = session_limits(&mut caps, max_inflight);
+    init_out.max_background = caps.max_background;
+    init_out.congestion_threshold = caps.congestion_threshold;
     let out_bytes = &struct_as_bytes(&init_out)[..out_len];
     let reply_hdr = FuseOutHeader {
         len: (size_of::<FuseOutHeader>() + out_len) as u32,
@@ -1886,7 +2220,7 @@ fn perform_fuse_init(
     writev_dev(master_fd, &iovs)?;
     metrics.record_op(FUSE_INIT, started.elapsed().as_nanos() as u64, false);
     metrics.record_negotiated_caps(&caps, 1);
-    Ok(caps)
+    Ok((caps, limit, reserve))
 }
 
 /// Zero-allocation stack panic guard for inline synchronous FUSE fast paths.
@@ -2028,7 +2362,7 @@ fn encode_reply_struct_and_bytes<T: Copy>(
 ///
 /// Serializes the wire FUSE reply (`[FuseOutHeader][body]`) directly into the
 /// caller's reusable `out_buf` (zero per-op allocation) so both:
-/// - Linux 6.0–6.13 `/dev/fuse` `DevFuseUring` (batched `IORING_OP_WRITE`) &
+/// - Linux 5.15+ `/dev/fuse` `DevFuseUring` (batched `IORING_OP_WRITE`) &
 ///   blocking fallback (`write_all_dev`), and
 /// - Linux 6.14+ `FUSE_OVER_IO_URING` (`uring.rs`)
 /// share one canonical parser and encoder with zero duplicated opcode logic.
@@ -2544,11 +2878,15 @@ fn execute_sync_rollback<H: FuseHandler + 'static>(
             };
             if handler.try_release_sync(ctx, rel_req).is_none() {
                 let h = Arc::clone(handler);
-                let inflight_guard = inflight.enter();
-                rt.spawn(async move {
-                    let _inflight_guard = inflight_guard;
-                    let _ = h.release(ctx, rel_req).await;
-                });
+                if let Some(inflight_guard) = inflight.try_cleanup() {
+                    rt.spawn(async move {
+                        let _inflight_guard = inflight_guard;
+                        let _ = h.release(ctx, rel_req).await;
+                    });
+                } else {
+                    let _inflight_guard = inflight.enter_inline();
+                    let _ = rt.block_on(h.release(ctx, rel_req));
+                }
             }
         }
         SyncRollback::Opendir { fh, req_flags } => {
@@ -2560,11 +2898,15 @@ fn execute_sync_rollback<H: FuseHandler + 'static>(
             };
             if handler.try_releasedir_sync(ctx, rel_req).is_none() {
                 let h = Arc::clone(handler);
-                let inflight_guard = inflight.enter();
-                rt.spawn(async move {
-                    let _inflight_guard = inflight_guard;
-                    let _ = h.releasedir(ctx, rel_req).await;
-                });
+                if let Some(inflight_guard) = inflight.try_cleanup() {
+                    rt.spawn(async move {
+                        let _inflight_guard = inflight_guard;
+                        let _ = h.releasedir(ctx, rel_req).await;
+                    });
+                } else {
+                    let _inflight_guard = inflight.enter_inline();
+                    let _ = rt.block_on(h.releasedir(ctx, rel_req));
+                }
             }
         }
         SyncRollback::ReaddirPlus { nodeids } => {
@@ -2579,7 +2921,8 @@ fn execute_sync_rollback<H: FuseHandler + 'static>(
 
 /// Attempt to serve one of the 13 lock-free / cached inline synchronous opcodes
 /// directly on a blocking `/dev/fuse` worker thread without allocating `Bytes` or
-/// spawning a Tokio task.
+/// spawning a Tokio task. None falls through to async dispatch. Some(true)
+/// means a successful reply was delivered, excluding cancelled requests.
 #[allow(clippy::too_many_arguments)]
 fn try_dispatch_inline<H: FuseHandler + 'static>(
     dev_fd: RawFd,
@@ -2590,7 +2933,7 @@ fn try_dispatch_inline<H: FuseHandler + 'static>(
     metrics: &FuseV2Metrics,
     rt: &tokio::runtime::Handle,
     inflight: &Arc<InflightTracker>,
-) -> bool {
+) -> Option<bool> {
     let started = Instant::now();
     let mut panic_guard =
         InlinePanicReplyGuard::new(dev_fd, hdr.unique, metrics, hdr.opcode, started);
@@ -2598,29 +2941,24 @@ fn try_dispatch_inline<H: FuseHandler + 'static>(
     let (out_err, rollback) = match try_encode_inline_sync(hdr, body, None, handler, reply_buf) {
         SyncInlineOutcome::Miss => {
             panic_guard.disarm();
-            return false;
+            return None;
         }
         SyncInlineOutcome::Hit { out_err, rollback } => (out_err, rollback),
     };
 
-    if let Some(rb) = rollback {
-        let interrupted = matches!(write_all_dev_checked(dev_fd, reply_buf), Ok(false));
-        panic_guard.disarm();
-        if interrupted {
-            execute_sync_rollback(rb, RequestContext::from(hdr), handler, rt, inflight);
-        }
-    } else {
-        let _ = write_all_dev(dev_fd, reply_buf);
-        panic_guard.disarm();
+    let delivered = write_all_dev_checked(dev_fd, reply_buf);
+    panic_guard.disarm();
+    if let (Ok(false), Some(rb)) = (&delivered, rollback) {
+        execute_sync_rollback(rb, RequestContext::from(hdr), handler, rt, inflight);
     }
 
     metrics.record_op(hdr.opcode, started.elapsed().as_nanos() as u64, out_err != 0);
-    true
+    Some(out_err == 0 && matches!(delivered, Ok(true)))
 }
 
 // ---------------------------------------------------------------------------
 // Per-Worker Standard 64-byte SQE / 16-byte CQE `io_uring` `/dev/fuse` Engine
-// (Linux 6.0–6.13: zero `poll()`, `EPOLLEXCLUSIVE`, 1-syscall Reply+Poll+Read)
+// (Linux 5.15+: zero `poll()`, `EPOLLEXCLUSIVE`, 1-syscall Reply+Poll+Read)
 // ---------------------------------------------------------------------------
 
 const DEV_FUSE_URING_ENTRIES: u32 = 32;
@@ -2632,6 +2970,29 @@ const TAG_POLL: u64 = 1;
 const TAG_READ: u64 = 2;
 const TAG_WAKE: u64 = 3;
 const TAG_REPLY_BASE: u64 = 0x100;
+const TAG_CANCEL: u64 = 0x200;
+const IORING_OP_ASYNC_CANCEL: u8 = 14;
+const WORKER_RETIRE_TIMEOUT: Duration = Duration::from_secs(2);
+
+// Each one-shot original has exactly one terminal CQE. Cancellation CQEs
+// deliberately have no ownership bit. No SQE on this ring suppresses CQEs.
+const WORKER_TAGS: [u64; 3 + DEV_FUSE_REPLY_SLOTS] = [
+    TAG_POLL, TAG_READ, TAG_WAKE, TAG_REPLY_BASE, TAG_REPLY_BASE + 1,
+    TAG_REPLY_BASE + 2, TAG_REPLY_BASE + 3, TAG_REPLY_BASE + 4,
+    TAG_REPLY_BASE + 5, TAG_REPLY_BASE + 6, TAG_REPLY_BASE + 7,
+];
+const WAIT_MASK: u16 = 1 | (1 << 2);
+const BORROW_MASK: u16 = ((1 << WORKER_TAGS.len()) - 1) & !WAIT_MASK;
+
+#[inline]
+fn worker_op_bit(tag: u64) -> u16 {
+    match tag {
+        TAG_POLL => 1,
+        TAG_READ => 1 << 1,
+        TAG_WAKE => 1 << 2,
+        _ => reply_slot_from_tag(tag).map_or(0, |slot| 1 << (3 + slot)),
+    }
+}
 
 #[inline]
 fn reply_slot_from_tag(tag: u64) -> Option<usize> {
@@ -2729,7 +3090,7 @@ fn try_init_dev_fuse_uring(dev_fd: RawFd, wake_fd: RawFd) -> Result<DevFuseUring
     }
 }
 
-/// Per-worker standard `io_uring` ring for Linux 6.0–6.13 `/dev/fuse` transport:
+/// Per-worker standard `io_uring` ring for Linux 5.15+ `/dev/fuse` transport:
 /// - `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_DEFER_TASKRUN`
 ///   (with graceful `EINVAL` fallback to `SINGLE_ISSUER` / `0`),
 /// - Fixed files `[0 = dev_fd, 1 = wake_efd]` (`dev_fd` MUST already have `O_NONBLOCK` set
@@ -2751,6 +3112,10 @@ pub(crate) struct DevFuseUring {
     params: IoUringParams,
     sq_mask: u32,
     cq_mask: u32,
+    poll_flags: u8,
+    outstanding: u16,
+    max_reply_bytes: usize,
+    peak_outstanding: u32,
     #[cfg_attr(not(test), allow(dead_code))]
     setup_flags: u32,
     #[cfg(test)]
@@ -2795,6 +3160,9 @@ impl DevFuseUring {
         }
         // SAFETY: `sys_io_uring_setup` returned a valid ring fd.
         let ring_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        // Both linked operations produce terminal completions on every supported kernel.
+        let poll_flags = dev_fuse_poll_flags(params.features)?;
 
         let sq_ring_sz =
             params.sq_off.array as usize + (params.sq_entries as usize) * size_of::<u32>();
@@ -2893,6 +3261,10 @@ impl DevFuseUring {
             params,
             sq_mask,
             cq_mask,
+            poll_flags,
+            outstanding: 0,
+            max_reply_bytes: 4096,
+            peak_outstanding: 0,
             setup_flags: chosen_flags,
             #[cfg(test)]
             dev_fd_was_nonblocking_at_register,
@@ -2976,11 +3348,19 @@ impl DevFuseUring {
         if tail.wrapping_sub(head) >= self.params.sq_entries {
             return Err(libc::EBUSY);
         }
+        let bit = worker_op_bit(sqe.user_data);
+        if self.outstanding & bit != 0 {
+            return Err(libc::EBUSY);
+        }
         let idx = (tail & self.sq_mask) as usize;
         unsafe {
             ptr::write(self.sqes_ptr.add(idx), sqe);
             let array_ptr = self.sq_ptr.add(self.params.sq_off.array as usize) as *mut u32;
             ptr::write(array_ptr.add(idx), idx as u32);
+            // Record ownership before publishing this SQE, including SQEs
+            // queued but not yet consumed by a partially successful enter.
+            self.outstanding |= bit;
+            self.peak_outstanding = self.peak_outstanding.max(self.outstanding.count_ones());
             (*tail_ptr).store(tail.wrapping_add(1), Ordering::Release);
         }
         Ok(())
@@ -3005,20 +3385,26 @@ impl DevFuseUring {
     }
 
     /// Arm the 2-SQE linked pair:
-    /// 1. `POLL_ADD(fixed_fd=0, EPOLLIN | EPOLLEXCLUSIVE, FIXED_FILE | IO_LINK | CQE_SKIP_SUCCESS)`
+    /// 1. A linked exclusive poll, always with its own terminal CQE.
     /// 2. `READ(fixed_fd=0, buf_ptr, buf_len, FIXED_FILE)`
     ///
     /// Guarantees atomic SQ headroom so `POLL_ADD` is never submitted without its linked `READ`.
-    pub(crate) fn push_dev_poll_and_read(
+    /// # Safety
+    /// The writable allocation must stay valid and exclusive through TAG_READ
+    /// or retirement of this ring, including unwinding.
+    unsafe fn push_dev_poll_and_read(
         &mut self,
         buf_ptr: *mut u8,
         buf_len: usize,
         pending_submit: &mut u32,
     ) -> Result<(), i32> {
+        if buf_len > u32::MAX as usize {
+            return Err(libc::EINVAL);
+        }
         self.ensure_sq_space(2, pending_submit)?;
         let poll_sqe = IoUringSqe64 {
             opcode: IORING_OP_POLL_ADD,
-            flags: IOSQE_FIXED_FILE | IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS,
+            flags: self.poll_flags,
             fd: DEV_FIXED_FD_FUSE,
             op_flags: encode_poll32_events(EPOLLIN_MASK | EPOLLEXCLUSIVE_MASK),
             user_data: TAG_POLL,
@@ -3044,13 +3430,18 @@ impl DevFuseUring {
     /// `TAG_REPLY_BASE + slot` (NO `IOSQE_CQE_SKIP_SUCCESS`) so it batches with the next
     /// `POLL_ADD + READ` into ONE single `io_uring_enter` syscall while guaranteeing the
     /// caller observes explicit CQE completion before ever reusing `reply_bufs[slot]`.
-    pub(crate) fn push_dev_write_slot(
+    /// # Safety
+    /// Keep the allocation alive and immutable until its slot completes or
+    /// this ring retires, including unwinding.
+    unsafe fn push_dev_write_slot(
         &mut self,
         slot: usize,
         data: &[u8],
         pending_submit: &mut u32,
     ) -> Result<(), i32> {
-        debug_assert!(slot < DEV_FUSE_REPLY_SLOTS);
+        if slot >= DEV_FUSE_REPLY_SLOTS || data.len() > self.max_reply_bytes || data.len() > u32::MAX as usize {
+            return Err(libc::EINVAL);
+        }
         self.ensure_sq_space(1, pending_submit)?;
         let write_sqe = IoUringSqe64 {
             opcode: IORING_OP_WRITE,
@@ -3102,12 +3493,96 @@ impl DevFuseUring {
         unsafe {
             (*head_ptr).store(head.wrapping_add(1), Ordering::Release);
         }
+        self.outstanding &= !worker_op_bit(cqe.user_data);
         Some(cqe)
+    }
+
+    /// Called on the original issuing thread, also during Rust unwind. A
+    /// cancel result (including ENOENT or EALREADY) never releases a borrow:
+    /// only consuming the corresponding READ/WRITE CQE releases its slot.
+    fn retire(&mut self) -> Result<(), i32> {
+        let start = Instant::now();
+        let mut cancels = 0u16;
+        let mut last_error = libc::ETIMEDOUT;
+        while self.outstanding != 0 {
+            while self.pop_cqe().is_some() {}
+            if self.outstanding == 0 {
+                break;
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= WORKER_RETIRE_TIMEOUT {
+                return Err(last_error);
+            }
+            for tag in WORKER_TAGS {
+                let bit = worker_op_bit(tag);
+                // Let ordinary replies finish before attempting cancellation.
+                if self.outstanding & !cancels & bit == 0
+                    || (tag >= TAG_REPLY_BASE && elapsed < Duration::from_millis(20))
+                {
+                    continue;
+                }
+                match self.push_sqe(IoUringSqe64 {
+                    opcode: IORING_OP_ASYNC_CANCEL,
+                    fd: -1,
+                    addr: tag,
+                    user_data: TAG_CANCEL,
+                    ..Default::default()
+                }) {
+                    Ok(()) => cancels |= bit,
+                    Err(libc::EBUSY) => break,
+                    Err(e) => {
+                        last_error = e;
+                        break;
+                    }
+                }
+            }
+            // GETEVENTS drives DEFER_TASKRUN on its owner. min_complete=0
+            // ensures a quiet device cannot turn this poll into an infinite wait.
+            let rc = unsafe {
+                sys_io_uring_enter(
+                    self.ring_fd.as_raw_fd(), self.sq_pending(), 0, IORING_ENTER_GETEVENTS,
+                )
+            };
+            if rc < 0 {
+                let code = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+                if !matches!(code, libc::EINTR | libc::EAGAIN | libc::EBUSY) {
+                    last_error = code;
+                }
+            }
+            if self.outstanding != 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DevFuseUring {
+    fn retire_before_release(&mut self) {
+        if self.retire().is_ok() || self.outstanding & BORROW_MASK == 0 {
+            return;
+        }
+        // This transport is only selected by the dedicated mount daemon.
+        // Bypassing Rust destructors prevents recycling borrowed storage
+        // when the kernel has not confirmed retirement. _exit emits no core.
+        // Re-open stderr nonblocking: a full logging pipe cannot hold shutdown.
+        const MESSAGE: &[u8] = b"dtfs: unconfirmed io_uring buffer retirement; mount daemon exits 74\n";
+        unsafe {
+            let fd = libc::open(
+                c"/proc/self/fd/2".as_ptr(),
+                libc::O_WRONLY | libc::O_APPEND | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                libc::write(fd, MESSAGE.as_ptr().cast(), MESSAGE.len());
+            }
+            libc::_exit(74);
+        }
     }
 }
 
 impl Drop for DevFuseUring {
     fn drop(&mut self) {
+        self.retire_before_release();
         unsafe {
             libc::munmap(self.sqes_ptr.cast::<libc::c_void>(), self.sqes_mmap_len);
             if !self.single_mmap {
@@ -3118,7 +3593,7 @@ impl Drop for DevFuseUring {
     }
 }
 
-/// Per-worker batched `io_uring` `/dev/fuse` event loop (Linux 6.0–6.13):
+/// Per-worker batched `io_uring` `/dev/fuse` event loop (Linux 5.15+):
 /// - Zero `poll(2)` syscalls,
 /// - Exact 1/N single-worker wakeups via `IORING_OP_POLL_ADD(EPOLLIN | EPOLLEXCLUSIVE)`,
 /// - Zero `io-wq` thread offload (`O_NONBLOCK` `dev_fd` + `DEFER_TASKRUN`),
@@ -3143,7 +3618,7 @@ fn worker_uring_dev_fuse_loop<H: FuseHandler + 'static>(
 ) {
     let raw_dev_fd = dev_fd.as_raw_fd();
     // Declare buffers BEFORE rebinding `ring` so Rust's reverse drop order ALWAYS
-    // closes `ring_fd` (canceling kernel buffer references) before freeing `raw_buf`
+    // retires kernel buffer references before freeing `raw_buf`
     // or `reply_bufs` — even on panic unwind!
     let mut raw_buf = buf_pool.acquire_capacity(buf_size);
     let mut reply_bufs: [Vec<u8>; DEV_FUSE_REPLY_SLOTS] =
@@ -3151,7 +3626,9 @@ fn worker_uring_dev_fuse_loop<H: FuseHandler + 'static>(
     let mut fallback_reply_buf = Vec::with_capacity(4096);
     let mut reply_in_flight_mask: u8 = 0;
     let mut reply_cursor: usize = 0;
+    // Unwind drops this binding before the allocations declared above.
     let mut ring = ring;
+    ring.max_reply_bytes = buf_size;
 
     let mut pending_submit: u32 = 0;
     let mut read_armed = false;
@@ -3170,13 +3647,12 @@ fn worker_uring_dev_fuse_loop<H: FuseHandler + 'static>(
             }
             wake_armed = true;
         }
-        if !read_armed {
+        if !read_armed && ring.outstanding & worker_op_bit(TAG_POLL) == 0 {
             raw_buf.clear();
             if raw_buf.capacity() < buf_size {
                 raw_buf.reserve(buf_size);
             }
-            if ring
-                .push_dev_poll_and_read(raw_buf.as_mut_ptr(), buf_size, &mut pending_submit)
+            if unsafe { ring.push_dev_poll_and_read(raw_buf.as_mut_ptr(), buf_size, &mut pending_submit) }
                 .is_err()
             {
                 dev_dead = true;
@@ -3237,8 +3713,8 @@ fn worker_uring_dev_fuse_loop<H: FuseHandler + 'static>(
                     }
                 }
                 TAG_POLL => {
-                    // Only posted on error (CQE_SKIP_SUCCESS suppresses successful polls).
-                    // Linked `TAG_READ` will deliver `-ECANCELED` and clear `read_armed`.
+                    // A successful poll reports readiness only. The
+                    // linked TAG_READ still owns the buffer until it completes.
                     if cqe.res < 0 {
                         let errno = -cqe.res;
                         if errno == libc::ENODEV
@@ -3307,8 +3783,7 @@ fn worker_uring_dev_fuse_loop<H: FuseHandler + 'static>(
                             {
                                 let rbuf = &mut reply_bufs[slot];
                                 encode_reply_err(rbuf, hdr.unique, libc::EINVAL);
-                                if ring
-                                    .push_dev_write_slot(slot, rbuf, &mut pending_submit)
+                                if unsafe { ring.push_dev_write_slot(slot, rbuf, &mut pending_submit) }
                                     .is_ok()
                                 {
                                     reply_in_flight_mask |= 1u8 << slot;
@@ -3334,8 +3809,7 @@ fn worker_uring_dev_fuse_loop<H: FuseHandler + 'static>(
                             {
                                 let rbuf = &mut reply_bufs[slot];
                                 encode_reply_err(rbuf, hdr.unique, libc::EINVAL);
-                                if ring
-                                    .push_dev_write_slot(slot, rbuf, &mut pending_submit)
+                                if unsafe { ring.push_dev_write_slot(slot, rbuf, &mut pending_submit) }
                                     .is_ok()
                                 {
                                     reply_in_flight_mask |= 1u8 << slot;
@@ -3469,8 +3943,7 @@ fn worker_uring_dev_fuse_loop<H: FuseHandler + 'static>(
                                 // Batch reply write with the upcoming `POLL_ADD + READ`!
                                 // Slot stays reserved in `reply_in_flight_mask` until its explicit
                                 // `TAG_REPLY_BASE + slot` CQE confirms kernel read completion.
-                                if ring
-                                    .push_dev_write_slot(slot, rbuf, &mut pending_submit)
+                                if unsafe { ring.push_dev_write_slot(slot, rbuf, &mut pending_submit) }
                                     .is_ok()
                                 {
                                     panic_guard.disarm();
@@ -3497,7 +3970,11 @@ fn worker_uring_dev_fuse_loop<H: FuseHandler + 'static>(
 
                     // Async cache-miss / I/O path: zero-copy `PooledFrame` for >8 KiB frames,
                     // cheap copy for <=8 KiB, dispatched to Tokio while we immediately re-arm.
-                    let body_owned = if n > LARGE_FRAME_POOL_THRESHOLD {
+                    let Some(inflight_guard) = admit_async_request(
+                        hdr, n, &raw_buf[body_start..body_end], &dev_fd, &caps, &handler,
+                        &metrics, &pipes, &rt, &inflight,
+                    ) else { continue; };
+                    let body_owned = if n > LARGE_FRAME_POOL_THRESHOLD && !is_cleanup_request(hdr.opcode) {
                         let replacement = buf_pool.acquire_capacity(buf_size);
                         let old_buf = std::mem::replace(&mut raw_buf, replacement);
                         let frame = PooledFrame {
@@ -3507,7 +3984,7 @@ fn worker_uring_dev_fuse_loop<H: FuseHandler + 'static>(
                         };
                         Bytes::from_owner(frame).slice(body_start..body_end)
                     } else {
-                        Bytes::copy_from_slice(&raw_buf[body_start..body_end])
+                        copy_request_body(hdr.opcode, &raw_buf[body_start..body_end])
                     };
                     let sender = FuseReplySender {
                         dev_fd: dev_fd.clone(),
@@ -3520,8 +3997,6 @@ fn worker_uring_dev_fuse_loop<H: FuseHandler + 'static>(
                     let h = handler.clone();
                     let c = caps.clone();
                     let m = metrics.clone();
-                    let inflight_guard = inflight.enter();
-
                     rt.spawn(async move {
                         let _inflight_guard = inflight_guard;
                         dispatch_async_request(hdr, body_owned, c, h, sender, m).await;
@@ -3536,11 +4011,79 @@ fn worker_uring_dev_fuse_loop<H: FuseHandler + 'static>(
     if !dev_dead && pending_submit > 0 {
         let _ = ring.submit_and_wait(pending_submit, 0);
     }
-    // Explicitly close `ring_fd` BEFORE returning `raw_buf` to `buf_pool` or freeing `reply_bufs`.
+    ring.retire_before_release();
+    eprintln!("dtfs-fuse classic ring retirement outstanding={} peak_operations={} operation_bound={} borrowed_byte_bound={}",
+              ring.outstanding.count_ones(), ring.peak_outstanding, WORKER_TAGS.len(),
+              buf_size.saturating_mul(1 + DEV_FUSE_REPLY_SLOTS));
     drop(ring);
     buf_pool.release(raw_buf);
 }
 
+/// Only the single blocking reader owns this fixed-window budget. No
+/// outstanding poll, fd flags or request buffers survive a burst.
+struct ReaderPoll {
+    interval: Duration,
+    window: Instant,
+    remaining: Duration,
+}
+
+impl ReaderPoll {
+    const WINDOW: Duration = Duration::from_millis(10);
+    const BUDGET: Duration = Duration::from_millis(1);
+    const MAX_POLLS: usize = 32;
+
+    fn new(interval: Duration) -> Self {
+        Self { interval, window: Instant::now(), remaining: Self::BUDGET }
+    }
+
+    fn allowance(&mut self, now: Instant) -> Duration {
+        if now.saturating_duration_since(self.window) >= Self::WINDOW {
+            self.window = now;
+            self.remaining = Self::BUDGET;
+        }
+        self.interval.min(self.remaining)
+    }
+
+    fn after_reply(&mut self, fd: RawFd, force_exit: &AtomicBool, metrics: &FuseV2Metrics) {
+        if force_exit.load(Ordering::Acquire) {
+            return;
+        }
+        let start = Instant::now();
+        let limit = self.allowance(start);
+        if limit.is_zero() {
+            metrics.reader_poll_budget_skips_total.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut ready = false;
+        for _ in 0..Self::MAX_POLLS {
+            if force_exit.load(Ordering::Acquire) || start.elapsed() >= limit {
+                break;
+            }
+            // SAFETY: one stack pollfd, borrowed only for this syscall.
+            // Any error (including EINTR) or hangup ends the hint. The
+            // normal interruptible read still owns all request handling.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if rc != 0 {
+                ready = rc > 0 && pfd.revents == libc::POLLIN;
+                break;
+            }
+        }
+        // Charge actual wall time, including preemption. A stalled clock
+        // still consumes the full allowance and can't spin indefinitely.
+        let elapsed = start.elapsed();
+        let charge = if elapsed.is_zero() { limit } else { elapsed };
+        self.remaining = self.remaining.saturating_sub(charge);
+        metrics.reader_poll_attempts_total.fetch_add(1, Ordering::Relaxed);
+        if ready {
+            metrics.reader_poll_ready_total.fetch_add(1, Ordering::Relaxed);
+        }
+        metrics.reader_poll_elapsed_ns_total.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Existing transport and admission fixtures exercise the default reader.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn worker_read_loop<H: FuseHandler + 'static>(
     dev_fd: Arc<OwnedFd>,
@@ -3556,10 +4099,36 @@ fn worker_read_loop<H: FuseHandler + 'static>(
     worker_tids: Arc<Mutex<Vec<libc::pthread_t>>>,
     buf_pool: Arc<BufPool>,
 ) {
+    worker_read_loop_with_poll(
+        dev_fd, buf_size, caps, handler, metrics, pipes, rt, destroyed, inflight,
+        force_exit, worker_tids, buf_pool, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_read_loop_with_poll<H: FuseHandler + 'static>(
+    dev_fd: Arc<OwnedFd>,
+    buf_size: usize,
+    caps: Arc<NegotiatedCaps>,
+    handler: Arc<H>,
+    metrics: Arc<FuseV2Metrics>,
+    pipes: Arc<SplicePipePool>,
+    rt: tokio::runtime::Handle,
+    destroyed: Arc<AtomicBool>,
+    inflight: Arc<InflightTracker>,
+    force_exit: Arc<AtomicBool>,
+    worker_tids: Arc<Mutex<Vec<libc::pthread_t>>>,
+    buf_pool: Arc<BufPool>,
+    poll_interval: Option<Duration>,
+) {
     // Register this worker's pthread_t (and unblock SIGUSR2) with an RAII guard
     // so shutdown can interrupt blocking `read(dev_fd)` via SIGUSR2 while keeping
     // `/dev/fuse` 100% blocking (`WQ_FLAG_EXCLUSIVE` single-worker wakeups).
     let _tid_guard = WorkerTidGuard::register(worker_tids);
+    let mut reader_poll = poll_interval.map(ReaderPoll::new);
+    let _poll_active = reader_poll.as_ref().map(|_| {
+        super::metrics::LiveReader::enter(&metrics.reader_poll_active)
+    });
     let raw_dev_fd = dev_fd.as_raw_fd();
     let mut raw_buf = buf_pool.acquire_capacity(buf_size);
     let mut reply_buf = Vec::with_capacity(4096);
@@ -3681,7 +4250,7 @@ fn worker_read_loop<H: FuseHandler + 'static>(
 
         // Inline synchronous fast path for the 13 hot metadata/handle opcodes
         // (zero Bytes allocation, zero Arc clones, zero rt.spawn).
-        if try_dispatch_inline(
+        if let Some(delivered) = try_dispatch_inline(
             raw_dev_fd,
             hdr,
             &raw_buf[body_start..body_end],
@@ -3691,13 +4260,25 @@ fn worker_read_loop<H: FuseHandler + 'static>(
             &rt,
             &inflight,
         ) {
+            if let Some(poll) = &mut reader_poll {
+                if delivered && n <= 512 && reply_buf.len() <= 512
+                    && matches!(hdr.opcode, FUSE_LOOKUP | FUSE_GETATTR | FUSE_STATX
+                        | FUSE_OPEN | FUSE_FLUSH | FUSE_RELEASE | FUSE_ACCESS | FUSE_IOCTL)
+                {
+                    poll.after_reply(raw_dev_fd, &force_exit, &metrics);
+                }
+            }
             continue;
         }
 
         // Own the request body bytes (zero-copy pooled ownership for large frames > 8 KiB,
         // cheap small copy for <= 8 KiB) and dispatch asynchronously onto Tokio so this
         // `/dev/fuse` reader thread returns immediately to read the next kernel request.
-        let body_owned = if n > LARGE_FRAME_POOL_THRESHOLD {
+        let Some(inflight_guard) = admit_async_request(
+            hdr, n, &raw_buf[body_start..body_end], &dev_fd, &caps, &handler,
+            &metrics, &pipes, &rt, &inflight,
+        ) else { continue; };
+        let body_owned = if n > LARGE_FRAME_POOL_THRESHOLD && !is_cleanup_request(hdr.opcode) {
             let replacement = buf_pool.acquire_capacity(buf_size);
             let old_buf = std::mem::replace(&mut raw_buf, replacement);
             let frame = PooledFrame {
@@ -3707,7 +4288,7 @@ fn worker_read_loop<H: FuseHandler + 'static>(
             };
             Bytes::from_owner(frame).slice(body_start..body_end)
         } else {
-            Bytes::copy_from_slice(&raw_buf[body_start..body_end])
+            copy_request_body(hdr.opcode, &raw_buf[body_start..body_end])
         };
         let sender = FuseReplySender {
             dev_fd: dev_fd.clone(),
@@ -3720,9 +4301,6 @@ fn worker_read_loop<H: FuseHandler + 'static>(
         let h = handler.clone();
         let c = caps.clone();
         let m = metrics.clone();
-        // Enter in-flight tracker BEFORE spawning so `drain()` can never miss a queued task.
-        let inflight_guard = inflight.enter();
-
         rt.spawn(async move {
             let _inflight_guard = inflight_guard;
             dispatch_async_request(hdr, body_owned, c, h, sender, m).await;
@@ -4895,6 +5473,29 @@ fn writev_dev(fd: RawFd, iovs: &[libc::iovec]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// The one-shot linked poll has a separate readiness completion.
+    /// Check the readiness CQE independently of the data/reply CQEs.
+    fn batch_completions(
+        ring: &mut DevFuseUring,
+        pending: u32,
+        data_count: u32,
+    ) -> (u32, Vec<IoUringCqe16>) {
+        let poll_count = 1;
+        let submitted = ring.submit_and_wait(pending, data_count + poll_count).unwrap();
+        let mut observed_polls = 0;
+        let mut completions = Vec::new();
+        while let Some(cqe) = ring.pop_cqe() {
+            if cqe.user_data == TAG_POLL {
+                assert!(cqe.res > 0 && (cqe.res as u32 & EPOLLIN_MASK) != 0);
+                observed_polls += 1;
+            } else {
+                completions.push(cqe);
+            }
+        }
+        assert_eq!(observed_polls, poll_count);
+        assert_eq!(completions.len(), data_count as usize);
+        (submitted, completions)
+    }
     use super::*;
     use crate::v2::abi::FUSE_SETXATTR_EXT;
     use std::io::Read as _;
@@ -5582,6 +6183,89 @@ mod tests {
         (out_hdr, rest.to_vec())
     }
 
+    #[tokio::test]
+    async fn reader_poll_is_bounded_opt_in_and_interruptible() {
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let cfg = FuseSessionConfig {
+            num_workers: 1,
+            io_uring_enabled: false,
+            ..Default::default()
+        };
+        let shared = FuseSession::new(cfg.clone(), metrics.clone());
+        assert_eq!(shared.reader_poll_interval(Some("8")), None);
+        let mut daemon = FuseSession::for_mount_daemon(cfg, metrics.clone());
+        for value in [None, Some(""), Some("0"), Some("-1"), Some("9"), Some("8ms")] {
+            assert_eq!(daemon.reader_poll_interval(value), None);
+        }
+        let interval = daemon.reader_poll_interval(Some("8")).unwrap();
+        assert_eq!(interval, Duration::from_micros(8));
+        daemon.cfg.num_workers = 2;
+        assert_eq!(daemon.reader_poll_interval(Some("8")), None);
+        daemon.cfg.num_workers = 1;
+        daemon.cfg.io_uring_enabled = true;
+        assert_eq!(daemon.reader_poll_interval(Some("8")), None);
+
+        let (dev, peer) = make_seqpacket_pair();
+        let fd = dev.as_raw_fd();
+        let prev = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_eq!(prev & libc::O_NONBLOCK, 0);
+        let exit = Arc::new(AtomicBool::new(false));
+        let mut budget = ReaderPoll::new(interval);
+        // Hold this synthetic window open even if this test gets descheduled.
+        let start = Instant::now() + Duration::from_secs(5);
+        budget.window = start;
+        budget.remaining = Duration::from_nanos(1);
+        assert_eq!(budget.allowance(start), Duration::from_nanos(1));
+        budget.after_reply(fd, &exit, &metrics);
+        assert!(budget.remaining.is_zero());
+        budget.after_reply(fd, &exit, &metrics);
+        assert_eq!(metrics.reader_poll_budget_skips_total.load(Ordering::Relaxed), 1);
+        assert!(budget.allowance(start + Duration::from_millis(9)).is_zero());
+        assert_eq!(budget.allowance(start + ReaderPoll::WINDOW), interval);
+        assert_eq!(budget.remaining, ReaderPoll::BUDGET);
+        budget.after_reply(fd, &AtomicBool::new(true), &metrics);
+        assert_eq!(metrics.reader_poll_attempts_total.load(Ordering::Relaxed), 1);
+
+        // Queue a second frame before the worker starts. A readiness
+        // hint must leave it untouched, and its error must not start a poll.
+        let peer_fd = peer.as_raw_fd();
+        send_fuse_frame(peer_fd, FUSE_GETATTR, 1, 1, struct_as_bytes(&FuseGetattrIn::default()));
+        send_fuse_frame(peer_fd, FUSE_GETATTR, 2, 1, &[]);
+        let tids = Arc::new(Mutex::new(Vec::new()));
+        let rt = tokio::runtime::Handle::current();
+        let worker = {
+            let (dev, metrics, exit, tids) = (dev.clone(), metrics.clone(), exit.clone(), tids.clone());
+            std::thread::spawn(move || {
+                worker_read_loop_with_poll(
+                    dev, 16_384, Arc::new(make_test_caps()), Arc::new(SyncFastPathHandler::new(true)),
+                    metrics, Arc::new(SplicePipePool::new(2, 65_536)), rt, Arc::new(AtomicBool::new(false)),
+                    Arc::new(InflightTracker::new()), exit, tids, Arc::new(BufPool::new(4)), Some(interval),
+                );
+            })
+        };
+        let (ok, _) = recv_fuse_reply(peer_fd);
+        let (err, _) = recv_fuse_reply(peer_fd);
+        assert_eq!((ok.unique, ok.error), (1, 0));
+        assert_eq!((err.unique, err.error), (2, -libc::EINVAL));
+        assert_eq!(metrics.reader_poll_active.load(Ordering::Relaxed), 1);
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) }, prev);
+
+        exit.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline, "reader did not stop on SIGUSR2");
+            signal_workers_sigusr2(&tids);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        worker.join().unwrap();
+        let report = metrics.render_prometheus();
+        assert!(report.contains("dtfs_fuse_reader_poll_active 0\n"));
+        assert!(report.contains("dtfs_fuse_reader_poll_attempts_total 2\n"));
+        assert!(report.contains("dtfs_fuse_reader_poll_ready_total 1\n"));
+        assert!(report.contains("dtfs_fuse_reader_poll_budget_skips_total 1\n"));
+        assert!(metrics.reader_poll_elapsed_ns_total.load(Ordering::Relaxed) > 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sigusr2_interrupts_blocking_read_on_force_exit_and_resumes_normal_eintr() {
         let (dev_fd, peer_fd) = make_seqpacket_pair();
@@ -6249,24 +6933,27 @@ mod tests {
         let (dev_fd, peer_fd) = make_seqpacket_pair();
         let wake_efd = Arc::new(create_wake_eventfd().expect("eventfd"));
         let mut read_buf = vec![0u8; 4096];
+        let preferred = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_DEFER_TASKRUN;
+        let mut probe = IoUringParams { flags: preferred, ..Default::default() };
+        // Probe and close one empty ring before allocating the ring under test.
+        let probe_fd = unsafe { sys_io_uring_setup(DEV_FUSE_URING_ENTRIES, &mut probe) };
+        if probe_fd >= 0 {
+            drop(unsafe { OwnedFd::from_raw_fd(probe_fd) });
+        }
         let mut ring = match try_init_dev_fuse_uring(dev_fd.as_raw_fd(), wake_efd.as_raw_fd()) {
             Ok(r) => r,
-            Err(libc::ENOSYS) | Err(libc::EPERM) => {
-                // Restricted container seccomp / io_uring_disabled=2: skip live syscall portion.
+            Err(libc::ENOSYS) | Err(libc::EPERM) | Err(libc::EOPNOTSUPP) => {
+                assert!(std::env::var_os("DTFS_REQUIRE_DEV_URING").is_none(),
+                        "this test venue requires successful ring setup");
                 return;
             }
             Err(e) => panic!("try_init_dev_fuse_uring unexpected errno={e}"),
         };
-        assert_ne!(
-            ring.setup_flags & IORING_SETUP_SINGLE_ISSUER,
-            0,
-            "Linux 6.x kernel must enable IORING_SETUP_SINGLE_ISSUER"
-        );
-        assert_ne!(
-            ring.setup_flags & IORING_SETUP_DEFER_TASKRUN,
-            0,
-            "Linux 6.1+ kernel must enable IORING_SETUP_DEFER_TASKRUN"
-        );
+        if probe_fd >= 0 {
+            assert_eq!(ring.setup_flags, preferred, "use the supported task-run flags");
+        } else {
+            assert_eq!(ring.setup_flags & !preferred, 0, "unexpected setup flags");
+        }
         let fd_flags = unsafe { libc::fcntl(dev_fd.as_raw_fd(), libc::F_GETFL) };
         assert_ne!(
             fd_flags & libc::O_NONBLOCK,
@@ -6274,10 +6961,10 @@ mod tests {
             "try_init_dev_fuse_uring must set O_NONBLOCK before IORING_REGISTER_FILES"
         );
 
-        // 3. Single-syscall batched `IORING_OP_WRITE` + `POLL_ADD(EPOLLEXCLUSIVE, IO_LINK | CQE_SKIP_SUCCESS)` + `READ` round-trip.
+        // 3. Single-syscall batched `IORING_OP_WRITE` + `POLL_ADD(EPOLLEXCLUSIVE, IO_LINK)` + `READ` round-trip.
         let mut pending = 0u32;
         ring.push_wake_poll(&mut pending).unwrap();
-        ring.push_dev_poll_and_read(read_buf.as_mut_ptr(), read_buf.len(), &mut pending)
+        unsafe { ring.push_dev_poll_and_read(read_buf.as_mut_ptr(), read_buf.len(), &mut pending) }
             .unwrap();
         assert_eq!(pending, 3);
 
@@ -6292,22 +6979,19 @@ mod tests {
         };
         assert_eq!(rc as usize, req1.len());
 
-        let submitted = ring.submit_and_wait(pending, 1).unwrap();
+        let (submitted, completions) = batch_completions(&mut ring, pending, 1);
         pending = pending.saturating_sub(submitted);
         assert_eq!(pending, 0);
-
-        // CQE_SKIP_SUCCESS suppresses TAG_POLL: ONLY TAG_READ completes!
-        let cqe1 = ring.pop_cqe().expect("TAG_READ CQE");
+        let cqe1 = &completions[0];
         assert_eq!(cqe1.user_data, TAG_READ);
         assert_eq!(cqe1.res as usize, req1.len());
         assert_eq!(&read_buf[..req1.len()], req1);
-        assert!(ring.pop_cqe().is_none(), "TAG_POLL must be skipped on success");
 
         // Now batch reply #1 WRITE(slot=0) + POLL_ADD + READ (3 SQEs in ONE io_uring_enter!).
         let rep1 = b"reply-one";
         let req2 = b"req-two";
-        ring.push_dev_write_slot(0, rep1, &mut pending).unwrap();
-        ring.push_dev_poll_and_read(read_buf.as_mut_ptr(), read_buf.len(), &mut pending)
+        unsafe { ring.push_dev_write_slot(0, rep1, &mut pending) }.unwrap();
+        unsafe { ring.push_dev_poll_and_read(read_buf.as_mut_ptr(), read_buf.len(), &mut pending) }
             .unwrap();
         assert_eq!(pending, 3);
 
@@ -6321,8 +7005,7 @@ mod tests {
         };
         assert_eq!(rc2 as usize, req2.len());
 
-        // `min_complete = 2` collects BOTH explicit TAG_REPLY(slot=0) and TAG_READ in 1 syscall!
-        let submitted2 = ring.submit_and_wait(pending, 2).unwrap();
+        let (submitted2, completions) = batch_completions(&mut ring, pending, 2);
         pending = pending.saturating_sub(submitted2);
         assert_eq!(pending, 0);
 
@@ -6339,10 +7022,10 @@ mod tests {
         assert_eq!(prc as usize, rep1.len());
         assert_eq!(&peer_rx[..rep1.len()], rep1);
 
-        // Collect BOTH explicit TAG_REPLY(slot=0) and TAG_READ CQEs (TAG_POLL stays skipped).
+        // Collect both the explicit reply-slot completion and the read.
         let mut saw_reply_slot0 = false;
         let mut saw_read2 = false;
-        while let Some(cqe) = ring.pop_cqe() {
+        for cqe in completions {
             if let Some(slot) = reply_slot_from_tag(cqe.user_data) {
                 assert_eq!(slot, 0);
                 assert_eq!(cqe.res as usize, rep1.len());
@@ -6352,14 +7035,14 @@ mod tests {
                 assert_eq!(&read_buf[..req2.len()], req2);
                 saw_read2 = true;
             } else {
-                panic!("unexpected CQE user_data={} (TAG_POLL must be skipped)", cqe.user_data);
+                panic!("unexpected CQE user_data={}", cqe.user_data);
             }
         }
         assert!(saw_reply_slot0, "explicit TAG_REPLY CQE must be delivered (no CQE_SKIP_SUCCESS)");
         assert!(saw_read2, "second TAG_READ CQE must arrive in the same io_uring_enter call");
 
         // 4. Instant wake_eventfd shutdown interruption on an idle ring!
-        ring.push_dev_poll_and_read(read_buf.as_mut_ptr(), read_buf.len(), &mut pending)
+        unsafe { ring.push_dev_poll_and_read(read_buf.as_mut_ptr(), read_buf.len(), &mut pending) }
             .unwrap();
         let wake_clone = Arc::clone(&wake_efd);
         let waker = std::thread::spawn(move || {
@@ -6375,6 +7058,11 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "wake_eventfd must interrupt io_uring_enter immediately"
         );
+        assert_ne!(ring.outstanding & worker_op_bit(TAG_READ), 0);
+        ring.retire().expect("consume all original CQEs");
+        assert_eq!(ring.outstanding, 0);
+        eprintln!("classic-ring ordinary batch verified submitted=3 wake=1 outstanding=0 peak={} operation_bound={} setup_flags={:#x}",
+                  ring.peak_outstanding, WORKER_TAGS.len(), ring.setup_flags);
         drop(ring);
         waker.join().unwrap();
     }
@@ -6396,7 +7084,7 @@ mod tests {
         // Quick probe for io_uring availability (handles seccomp / io_uring_disabled=2).
         match DevFuseUring::new(pipe_r.as_raw_fd(), wake_efd.as_raw_fd()) {
             Ok(probe_ring) => drop(probe_ring),
-            Err(libc::ENOSYS) | Err(libc::EPERM) => return,
+            Err(libc::ENOSYS) | Err(libc::EPERM) | Err(libc::EOPNOTSUPP) => return,
             Err(e) => panic!("DevFuseUring probe unexpected errno={e}"),
         }
 
@@ -6424,7 +7112,7 @@ mod tests {
                 let mut ring = DevFuseUring::new(pr.as_raw_fd(), we.as_raw_fd()).unwrap();
                 let mut pending = 0u32;
                 ring.push_wake_poll(&mut pending).unwrap();
-                ring.push_dev_poll_and_read(buf.as_mut_ptr(), 1, &mut pending)
+                unsafe { ring.push_dev_poll_and_read(buf.as_mut_ptr(), 1, &mut pending) }
                     .unwrap();
                 // Synchronously submit POLL_ADD(EPOLLIN | EPOLLEXCLUSIVE) into pipe waitqueue
                 // BEFORE crossing the barrier so all 8 waiters are guaranteed registered!
@@ -6533,7 +7221,7 @@ mod tests {
         // Probe io_uring availability first (handles restricted seccomp cleanly).
         match DevFuseUring::new(dev_fd.as_raw_fd(), wake_efd.as_raw_fd()) {
             Ok(probe) => drop(probe),
-            Err(libc::ENOSYS) | Err(libc::EPERM) => return,
+            Err(libc::ENOSYS) | Err(libc::EPERM) | Err(libc::EOPNOTSUPP) => return,
             Err(e) => panic!("DevFuseUring probe failed: {e}"),
         }
 
@@ -6808,9 +7496,10 @@ mod tests {
 
         // Success path: sets O_NONBLOCK BEFORE IORING_REGISTER_FILES so FFS_NOWAIT is active.
         let wake_efd = create_wake_eventfd().expect("eventfd");
+        let mut buf = [0u8; 64];
         let mut ring = match try_init_dev_fuse_uring(dev_fd.as_raw_fd(), wake_efd.as_raw_fd()) {
             Ok(r) => r,
-            Err(libc::ENOSYS) | Err(libc::EPERM) => {
+            Err(libc::ENOSYS) | Err(libc::EPERM) | Err(libc::EOPNOTSUPP) => {
                 let restored = unsafe { libc::fcntl(dev_fd.as_raw_fd(), libc::F_GETFL) };
                 assert_eq!(restored & libc::O_NONBLOCK, 0);
                 return;
@@ -6836,13 +7525,12 @@ mod tests {
         };
         assert_eq!(sent as usize, msg.len());
 
-        let mut buf = [0u8; 64];
         let mut pending = 0u32;
-        ring.push_dev_poll_and_read(buf.as_mut_ptr(), buf.len(), &mut pending)
+        unsafe { ring.push_dev_poll_and_read(buf.as_mut_ptr(), buf.len(), &mut pending) }
             .unwrap();
-        let submitted = ring.submit_and_wait(pending, 1).unwrap();
+        let (submitted, completions) = batch_completions(&mut ring, pending, 1);
         assert_eq!(submitted, 2);
-        let cqe = ring.pop_cqe().expect("TAG_READ CQE");
+        let cqe = &completions[0];
         assert_eq!(cqe.user_data, TAG_READ);
         assert_eq!(cqe.res as usize, msg.len());
         assert_eq!(&buf[..msg.len()], msg);
@@ -6893,7 +7581,7 @@ mod tests {
                 drop(probe);
                 clear_fd_nonblocking(dev_fd.as_raw_fd()).unwrap();
             }
-            Err(libc::ENOSYS) | Err(libc::EPERM) => return,
+            Err(libc::ENOSYS) | Err(libc::EPERM) | Err(libc::EOPNOTSUPP) => return,
             Err(e) => panic!("probe failed: {e}"),
         }
 

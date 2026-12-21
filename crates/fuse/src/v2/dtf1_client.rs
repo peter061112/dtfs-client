@@ -13,7 +13,8 @@ use dtfs_clientd::dtf1::{
     BARRIER_DISCARD, BARRIER_FLUSH, BARRIER_INVALIDATE, BARRIER_PENDING_SIZE, BARRIER_TRUNCATE,
     CAP_WRITE_FRAME_4M, DTFS_MAGIC, DTFS_MAX_PAYLOAD, DTFS_VERSION, DTFS_WRITE_FRAME_MAX,
     HEADER_LEN, OP_AUTH, OP_CAPS, OP_DATA_BARRIER, OP_ENDMOUNT, OP_READ, OP_WRITE, REPLY_LEN,
-    SUPPORTED_DATA_CAPS, WRITE_FLAG_KEEP_MTIME, WRITE_FLAG_SET_MTIME,
+    SUPPORTED_DATA_CAPS, WRITE_FLAG_KEEP_MTIME, WRITE_FLAG_SET_MTIME, WRITE_FLAG_PUNCH,
+    WRITE_FLAG_PUNCH_TAIL,
 };
 use dtfs_proto_types::{direct::DirectMtimeMode, Error, Result};
 use std::collections::HashMap;
@@ -825,6 +826,8 @@ fn encode_write_mtime(mode: DirectMtimeMode, mtime_ns: u64) -> (u32, u64) {
         DirectMtimeMode::Preserve => (WRITE_FLAG_KEEP_MTIME, 0),
         DirectMtimeMode::Set if mtime_ns != 0 => (WRITE_FLAG_SET_MTIME, mtime_ns),
         DirectMtimeMode::Set => (0, 0),
+        DirectMtimeMode::Punch => (WRITE_FLAG_PUNCH, mtime_ns),
+        DirectMtimeMode::PunchTail => (WRITE_FLAG_PUNCH_TAIL, mtime_ns),
     }
 }
 

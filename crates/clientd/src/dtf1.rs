@@ -72,6 +72,8 @@ pub const SUPPORTED_DATA_CAPS: u32 = CAP_BATCH
     | CAP_DATA_BARRIER_SIZE
     | CAP_WRITE_FRESH;
 
+pub const WRITE_FLAG_PUNCH: u32 = 1 << 27;
+pub const WRITE_FLAG_PUNCH_TAIL: u32 = 1 << 28;
 pub const WRITE_FLAG_FRESH_INODE: u32 = 1 << 29;
 pub const WRITE_FLAG_KEEP_MTIME: u32 = 1 << 30;
 pub const WRITE_FLAG_SET_MTIME: u32 = 1 << 31;
@@ -445,6 +447,13 @@ fn handle_caps(body: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn decode_write_mtime(flags: u32, size: u64) -> Result<(DirectMtimeMode, u64)> {
+    if flags & (WRITE_FLAG_PUNCH | WRITE_FLAG_PUNCH_TAIL) != 0 {
+        return match flags {
+            WRITE_FLAG_PUNCH if size != 0 => Ok((DirectMtimeMode::Punch, size)),
+            WRITE_FLAG_PUNCH_TAIL if size != 0 => Ok((DirectMtimeMode::PunchTail, size)),
+            _ => Err(Error::new(libc::EINVAL, "invalid punch flags")),
+        };
+    }
     match flags & WRITE_FLAG_MTIME_MASK {
         0 => Ok((DirectMtimeMode::Now, 0)),
         WRITE_FLAG_KEEP_MTIME => Ok((DirectMtimeMode::Preserve, 0)),

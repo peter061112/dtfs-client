@@ -44,7 +44,7 @@ const RECALL_ACK_TIMEOUT: Duration = Duration::from_millis(1_200);
 const RELEASE_LEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
-const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+pub(super) const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const POLL_FALLBACK_INTERVAL: Duration = Duration::from_millis(50);
 const QUIET_POLL_FALLBACK_INTERVAL: Duration = Duration::from_millis(100);
 const RECONNECT_BACKOFF_MIN: Duration = Duration::from_millis(100);
@@ -74,6 +74,12 @@ pub trait CoherenceTarget: Send + Sync + 'static {
 
     /// Fence mount with `EACCES` and initiate unmount when PAT/token is revoked (`AuthRevoked`).
     fn on_auth_revoked(&self) {}
+
+    // Poll fallback remains a valid ordinary lease but cannot prove
+    // continuous delivery for cached positives beyond their normal TTL.
+    fn fence_positive_lease(&self) {}
+    fn note_stream_activity(&self, _timeout: Duration) {}
+    fn note_heartbeat(&self, _sent: u64, _reply: &CoherenceLeaseReply) {}
 }
 
 /// Configuration for the FUSE v2 coherence client.
@@ -506,6 +512,33 @@ fn is_keepalive_json(trimmed: &[u8]) -> bool {
         || val.get("keepalive").is_some()
 }
 
+/// The server emits a single LF every 15s when idle. The compatibility
+/// decoder also tolerates legacy JSON markers, but arbitrary JSON containing
+/// a "keepalive" key must not extend the exclusive proof.
+fn verified_keepalive(line: &[u8]) -> bool {
+    if line.is_empty() {
+        return true; // Exactly LF, not a whitespace-only line.
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Marker {
+        Kind {
+            #[serde(rename = "type")]
+            kind: String,
+        },
+        Alive {
+            keepalive: bool,
+        },
+    }
+    match serde_json::from_slice::<Marker>(line) {
+        Ok(Marker::Kind { kind }) => {
+            kind.eq_ignore_ascii_case("keepalive") || kind.eq_ignore_ascii_case("ping")
+        }
+        Ok(Marker::Alive { keepalive }) => keepalive,
+        Err(_) => false,
+    }
+}
+
 /// Run `fut` until completion or until `shutdown` becomes `true` OR its sender drops.
 /// Never busy-spins on sender drop (`res.is_err()`) and cancels `fut` immediately on unmount.
 async fn run_until_shutdown<F: Future>(
@@ -861,6 +894,7 @@ impl SharedCoherenceState {
                         .metrics()
                         .coherence_events_total
                         .fetch_add(1, Ordering::Relaxed);
+                    target.fence_positive_lease();
                     // Trigger immediate heartbeat refresh to pull the updated EffectiveMountPolicy
                     // and QuotaHeadroom pushed by the server.
                     if let Ok(reply) = self.client.heartbeat().await {
@@ -1082,6 +1116,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
             }
 
             let touched = hb_target.drain_touched_inos(512);
+            let sent = super::positive_lease::now_ns();
             let Some(hb_res) = run_until_shutdown(
                 &mut hb_shutdown,
                 hb_shared.client.heartbeat_with_touched(touched),
@@ -1091,8 +1126,12 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                 break;
             };
 
+            if hb_res.is_err() {
+                hb_target.fence_positive_lease();
+            }
             match hb_res {
                 Ok(reply) => {
+                    hb_target.note_heartbeat(sent, &reply);
                     last_hb_ok = tokio::time::Instant::now();
                     if hb_shared.detect_heartbeat_restart(reply.coherence_seq, reply.lease_epoch) {
                         if run_until_shutdown(
@@ -1182,6 +1221,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
         struct StreamConnectedResetGuard<T: CoherenceTarget>(Arc<T>);
         impl<T: CoherenceTarget> Drop for StreamConnectedResetGuard<T> {
             fn drop(&mut self) {
+                self.0.fence_positive_lease();
                 self.0
                     .metrics()
                     .coherence_stream_connected
@@ -1234,6 +1274,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
 
                 match connect_res {
                     Ok(Ok(mut resp)) if resp.status().is_success() => {
+                        // A successful HTTP handshake is not a verified event.
                         st_target
                             .metrics()
                             .coherence_stream_connected
@@ -1256,6 +1297,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                                 biased;
                                 res = st_shutdown.changed() => {
                                     if res.is_err() || *st_shutdown.borrow() {
+                                        st_target.fence_positive_lease();
                                         st_target
                                             .metrics()
                                             .coherence_stream_connected
@@ -1274,6 +1316,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                                         stream_unsupported =
                                             st_shared.client.cfg.stream_base_url.trim().is_empty();
                                         backoff = RECONNECT_BACKOFF_MIN;
+                                        st_target.fence_positive_lease();
                                         st_target
                                             .metrics()
                                             .coherence_stream_connected
@@ -1289,6 +1332,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                                     for &b in bytes.as_ref() {
                                         if b == b'\n' {
                                             if oversized_line {
+                                                st_target.fence_positive_lease();
                                                 st_target.apply_full_resync();
                                                 st_target
                                                     .metrics()
@@ -1296,12 +1340,22 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                                                     .fetch_add(1, Ordering::Relaxed);
                                             } else {
                                                 let trimmed = trim_ascii_bytes(&line_buf);
-                                                if !trimmed.is_empty() {
+                                                if trimmed.is_empty() {
+                                                    if verified_keepalive(&line_buf) {
+                                                        st_target.note_stream_activity(STREAM_CHUNK_IDLE_TIMEOUT);
+                                                    } else {
+                                                        st_target.fence_positive_lease();
+                                                    }
+                                                } else {
                                                     if let Ok(ev) = serde_json::from_slice::<
                                                         CoherenceEvent,
                                                     >(
                                                         trimmed
                                                     ) {
+                                                        let advanced = ev.seq > since_seq;
+                                                        if !advanced {
+                                                            st_target.fence_positive_lease();
+                                                        }
                                                         if ev.seq > 0
                                                             && st_shared.detect_stream_restart(
                                                                 ev.seq,
@@ -1322,6 +1376,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                                                             .await
                                                             .is_none()
                                                             {
+                                                                st_target.fence_positive_lease();
                                                                 st_target
                                                                     .metrics()
                                                                     .coherence_stream_connected
@@ -1340,33 +1395,43 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                                                         .await
                                                         .is_none()
                                                         {
+                                                            st_target.fence_positive_lease();
                                                             st_target
                                                                 .metrics()
                                                                 .coherence_stream_connected
                                                                 .store(0, Ordering::Release);
                                                             return;
                                                         }
-                                                    } else if !is_keepalive_json(trimmed) {
-                                                        // Malformed NDJSON line -> conservative full resync!
-                                                        st_target.apply_full_resync();
-                                                        st_target
-                                                            .metrics()
-                                                            .coherence_resyncs_total
-                                                            .fetch_add(1, Ordering::Relaxed);
+                                                        if advanced && !force_reconnect {
+                                                            st_target.note_stream_activity(STREAM_CHUNK_IDLE_TIMEOUT);
+                                                        }
+                                                    } else if verified_keepalive(&line_buf) {
+                                                        st_target.note_stream_activity(STREAM_CHUNK_IDLE_TIMEOUT);
+                                                    } else {
+                                                        st_target.fence_positive_lease();
+                                                        if !is_keepalive_json(trimmed) {
+                                                            st_target.apply_full_resync();
+                                                            st_target
+                                                                .metrics()
+                                                                .coherence_resyncs_total
+                                                                .fetch_add(1, Ordering::Relaxed);
+                                                        }
                                                     }
                                                 }
                                             }
                                             line_buf.clear();
                                             oversized_line = false;
-                                        } else if b != b'\r' {
+                                        } else {
                                             if line_buf.len() < MAX_NDJSON_LINE_BYTES {
                                                 line_buf.push(b);
-                                            } else {
+                                            } else if !oversized_line {
+                                                st_target.fence_positive_lease();
                                                 oversized_line = true;
                                             }
                                         }
                                     }
                                     if force_reconnect {
+                                        st_target.fence_positive_lease();
                                         st_target
                                             .metrics()
                                             .coherence_stream_connected
@@ -1380,6 +1445,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                                     // `/events` BEFORE deciding whether to demote `SingleWriter` so
                                     // transient proxy/TCP resets never flap SingleWriter while our
                                     // server lease is still active!
+                                    st_target.fence_positive_lease();
                                     st_target
                                         .metrics()
                                         .coherence_stream_connected
@@ -1446,12 +1512,14 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                         // `coherence_listen`) OR server restarted and lost our mount_id: fall
                         // through to quiet `/events` polling below without demoting SingleWriter
                         // or triggering spurious resyncs.
+                        st_target.fence_positive_lease();
                         st_target
                             .metrics()
                             .coherence_stream_connected
                             .store(0, Ordering::Release);
                     }
                     _ => {
+                        st_target.fence_positive_lease();
                         st_target
                             .metrics()
                             .coherence_stream_connected
@@ -1538,6 +1606,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
             //   `/stream`, never spam resyncs, and never demote `SingleWriter`.
             // - Still delivers all real `CoherenceEvent`s, handles recalls/promotions, and
             //   re-probes `/stream` if the server restarts (`is_lost_lease_error` or `reconnect_rx`).
+            st_target.fence_positive_lease();
             st_target
                 .metrics()
                 .coherence_stream_connected
@@ -1592,6 +1661,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                         }
                     }
                     Err(ref err) if is_lost_lease_error(err) => {
+                        st_target.fence_positive_lease();
                         st_target
                             .metrics()
                             .coherence_stream_connected
@@ -1622,6 +1692,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                         break;
                     }
                     Err(HttpCallError::Unsupported(_)) => {
+                        st_target.fence_positive_lease();
                         st_target
                             .metrics()
                             .coherence_stream_connected
@@ -1640,6 +1711,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                         wait
                     }
                     Err(_) => {
+                        st_target.fence_positive_lease();
                         st_target
                             .metrics()
                             .coherence_stream_connected
@@ -1680,6 +1752,7 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                 }
             }
         }
+        st_target.fence_positive_lease();
         st_target
             .metrics()
             .coherence_stream_connected
@@ -1713,6 +1786,8 @@ mod tests {
     struct MockTarget {
         mode: AtomicU8,
         epoch: AtomicU64,
+        verified_frames: AtomicU64,
+        positive_fences: AtomicU64,
         metrics: Arc<FuseV2Metrics>,
         log: StdMutex<Vec<String>>,
     }
@@ -1722,6 +1797,8 @@ mod tests {
             Self {
                 mode: AtomicU8::new(initial as u8),
                 epoch: AtomicU64::new(0),
+                verified_frames: AtomicU64::new(0),
+                positive_fences: AtomicU64::new(0),
                 metrics: Arc::new(FuseV2Metrics::new()),
                 log: StdMutex::new(Vec::new()),
             }
@@ -1733,6 +1810,15 @@ mod tests {
     }
 
     impl CoherenceTarget for MockTarget {
+        fn note_stream_activity(&self, timeout: Duration) {
+            assert_eq!(timeout, STREAM_CHUNK_IDLE_TIMEOUT);
+            self.verified_frames.fetch_add(1, Ordering::Release);
+        }
+
+        fn fence_positive_lease(&self) {
+            self.positive_fences.fetch_add(1, Ordering::Release);
+        }
+
         fn coherence_mode(&self) -> CoherenceMode {
             CoherenceMode::from_u8(self.mode.load(Ordering::Acquire))
         }
@@ -1787,16 +1873,54 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_proof_requires_a_timely_verified_stream_frame() {
+        use crate::v2::positive_lease::PositiveLease;
+        use dtfs_client::ClaimGrant;
+        assert!(verified_keepalive(b""));
+        assert!(verified_keepalive(br#"{"type":"keepalive"}"#));
+        assert!(verified_keepalive(br#"{"type": "ping"}"#));
+        assert!(verified_keepalive(br#"{"keepalive":true}"#));
+        for line in [
+            " ", "\r", "{", r#"{"keepalive":false}"#, r#"{"keepalive":null}"#,
+            r#"{"type":"ping","seq":3}"#, r#"{"keepalive":true,"keepalive":true}"#,
+        ] {
+            assert!(!verified_keepalive(line.as_bytes()));
+        }
+        let second = 1_000_000_000;
+        let start = second;
+        let grant = ClaimGrant {
+            epoch: 7, lease_seconds: 120, granted: true, granted_flags: 1,
+        };
+        let reply = CoherenceLeaseReply {
+            mount_id: 17, root_ino: 1, lease_epoch: 3, lease_ttl_secs: 60,
+            mode: WireCoherenceMode::SingleWriter, ..Default::default()
+        };
+        let window = || PositiveLease::new(17, 1, 1, start, &grant, start, &reply).unwrap();
+        let idle = STREAM_CHUNK_IDLE_TIMEOUT.as_secs();
+        let early = window();
+        early.heartbeat(start, start + second, &reply);
+        assert!(!early.active(start + second, 3));
+        early.stream_activity(start + 15 * second, idle);
+        assert!(early.active(start + 20 * second, 3));
+        early.stream_activity(start + 30 * second, idle);
+        assert!(early.active(start + 46 * second, 3));
+        let late = window();
+        late.heartbeat(start + 20 * second, start + 21 * second, &reply);
+        late.stream_activity(start + idle * second, idle);
+        assert!(!late.active(start + idle * second, 3));
+    }
+
+    #[test]
     fn resolve_endpoints_handles_explicit_off_wildcard_and_ipv6() {
         assert_eq!(
             resolve_coherence_endpoints(Some("off"), "http://127.0.0.1:7940", Some("127.0.0.1:7930")),
             None
         );
         assert_eq!(
-            resolve_coherence_endpoints(Some("10.0.0.5:17930/"), "http://127.0.0.1:7940", None),
+            resolve_coherence_endpoints(Some("192.0.2.5:17930/"), "http://127.0.0.1:7940", None),
             Some((
-                "http://10.0.0.5:17930".to_owned(),
-                "http://10.0.0.5:17930".to_owned()
+                "http://192.0.2.5:17930".to_owned(),
+                "http://192.0.2.5:17930".to_owned()
             ))
         );
         assert_eq!(
@@ -2667,9 +2791,24 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // 1. Blank lines and keepalive lines MUST be ignored cleanly (0 resyncs).
-        stream_tx.send("\n   \n{\"type\":\"keepalive\"}\n".to_owned()).unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Handshake alone cannot certify a frame. A bare LF matches the
+        // actual server keepalive. Whitespace and a false JSON marker cannot
+        // renew the positive proof but remain ignored by ordinary clients.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while target.metrics.coherence_stream_connected.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(target.verified_frames.load(Ordering::Acquire), 0);
+        stream_tx.send("\n   \n{\"type\":\"keepalive\"}\n{\"keepalive\":false}\n".to_owned()).unwrap();
+        stream_tx.send("{\"seq\":2,\"kind\":\"inode_attr_changed\",\"ino\":7}\n".to_owned()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while target.verified_frames.load(Ordering::Acquire) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(target.verified_frames.load(Ordering::Acquire), 3);
+        assert_eq!(target.positive_fences.load(Ordering::Acquire), 2);
         assert_eq!(target.metrics.coherence_resyncs_total.load(Ordering::Relaxed), 0);
 
         // 2. Oversized line (> 256 KiB) MUST trigger `apply_full_resync()`.
@@ -2701,6 +2840,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         assert_eq!(target.metrics.coherence_resyncs_total.load(Ordering::Relaxed), 2);
+        assert_eq!(target.verified_frames.load(Ordering::Acquire), 3);
+        assert!(target.positive_fences.load(Ordering::Acquire) >= 4);
 
         let _ = tx.send(true);
         for t in tasks {

@@ -49,6 +49,11 @@ pub(crate) const MAX_SINGLE_INODE_CONCURRENT_WAVES: usize = 6;
 /// Wave size for concurrent single-inode full-chunk striped uploads (16 MiB = 4 × 4 MiB PUTs
 /// for 16..=128 MiB bursts, keeping peak in-flight RAM bounded across up to 6 concurrent waves).
 const SINGLE_INODE_STRIPE_WAVE_BYTES: u64 = 16 * 1024 * 1024;
+/// Independent payload budget for all flush producers of one data engine.
+/// Accommodates two full 64 MiB waves or eight streaming stripes. Dirty
+/// spans, cache residency and physical pack copies have separate lifetimes.
+const FLUSH_MATERIALIZATION_LIMIT: u64 =
+    SINGLE_INODE_STRIPE_WAVE_BYTES * MAX_BG_FLUSH_CONCURRENCY as u64;
 /// Maximum bounded wait for soft streaming RAM backpressure before falling back to NVMe spill.
 const STREAMING_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_millis(250);
 /// Cooldown after a Tier-2 NVMe stage spill ENOSPC/IO error to avoid CPU/disk spin storms.
@@ -416,6 +421,23 @@ struct FrozenSpans {
 }
 
 impl FrozenSpans {
+    /// Save dirty page provenance before the read/modify/write step fills
+    /// untouched holes with bytes indistinguishable from explicit zeros.
+    fn written_pages(&self, final_len: usize) -> Option<[u64; 4]> {
+        if self.is_full_chunk || self.spans.get(&0).is_some_and(|v| v.len() == final_len) {
+            return None;
+        }
+        let mut words = [0u64; 4];
+        for (&offset, span) in &self.spans {
+            if !span.is_empty() {
+                for page in offset / 4096..(offset + span.len()).div_ceil(4096) {
+                    words[page / 64] |= 1 << (page % 64);
+                }
+            }
+        }
+        Some(words)
+    }
+
     fn from_dirty(ds: DirtySpans) -> Self {
         let mut spans = BTreeMap::new();
         let mut byte_len = 0usize;
@@ -488,6 +510,24 @@ impl FrozenSpans {
         }
     }
 
+    /// Merge into the owned RMW materialization, never into a cached or frozen
+    /// source. Keep the zero-filled fallback for growth and spare capacity so
+    /// a truncated tail cannot resurface or pin uncharged bytes in the cache.
+    fn overlay_owned_base(&self, base: Vec<u8>) -> Arc<Vec<u8>> {
+        let final_len = base.len().max(self.max_end());
+        let mut buf = if base.len() == final_len && base.capacity() == final_len {
+            base
+        } else {
+            let mut fresh = vec![0u8; final_len];
+            fresh[..base.len()].copy_from_slice(&base);
+            fresh
+        };
+        for (&start, data) in &self.spans {
+            buf[start..start + data.len()].copy_from_slice(data);
+        }
+        Arc::new(buf)
+    }
+
     fn covers_range(&self, start: usize, end: usize) -> bool {
         if start >= end {
             return true;
@@ -553,9 +593,85 @@ enum ChunkStorage {
     },
 }
 
+/// Operations on server allocation metadata, independent of the bytes copied
+/// into an RMW buffer. An untouched page inherits the server's allocation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PageDelta {
+    written: [u64; 4],
+    punched: [u64; 4],
+}
+
+impl PageDelta {
+    fn validate_write(data: &[u8], mode: DirectMtimeMode) -> Result<()> {
+        if matches!(mode, DirectMtimeMode::Punch | DirectMtimeMode::PunchTail)
+            && data.iter().any(|&byte| byte != 0)
+        {
+            return Err(Error::new(libc::EINVAL, "nonzero data in punch write"));
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, start: usize, len: usize, mode: DirectMtimeMode) {
+        if len == 0 {
+            return;
+        }
+        let end = start + len;
+        let (first, stop, punch) = match mode {
+            DirectMtimeMode::Punch => (start.div_ceil(OVERLAY_PAGE), end / OVERLAY_PAGE, true),
+            DirectMtimeMode::PunchTail => (
+                start.div_ceil(OVERLAY_PAGE),
+                end.div_ceil(OVERLAY_PAGE),
+                true,
+            ),
+            _ => (start / OVERLAY_PAGE, end.div_ceil(OVERLAY_PAGE), false),
+        };
+        let (set, clear) = if punch {
+            (&mut self.punched, &mut self.written)
+        } else {
+            (&mut self.written, &mut self.punched)
+        };
+        for page in first..stop {
+            let bit = 1u64 << (page % 64);
+            set[page / 64] |= bit;
+            clear[page / 64] &= !bit;
+        }
+    }
+
+    fn from_commit(write: &DirectWriteCommit) -> Self {
+        let mut pages = Self::default();
+        if let Some(written) = write.written_pages {
+            pages.written = written;
+        } else {
+            pages.record(0, write.chunk_len as usize, DirectMtimeMode::Now);
+        }
+        pages.punched = write.punched_pages.unwrap_or_default();
+        pages
+    }
+
+    fn truncate(&mut self, len: usize) {
+        let count = len.div_ceil(OVERLAY_PAGE);
+        for i in 0..4 {
+            let keep = count.saturating_sub(i * 64).min(64);
+            let mask = u64::MAX.checked_shr((64 - keep) as u32).unwrap_or(0);
+            self.written[i] &= mask;
+            self.punched[i] &= mask;
+        }
+    }
+
+    fn overlay(&mut self, newer: Self) {
+        for i in 0..4 {
+            self.written[i] = (self.written[i] & !newer.punched[i]) | newer.written[i];
+            self.punched[i] = (self.punched[i] & !newer.written[i]) | newer.punched[i];
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DirtyChunk {
     storage: ChunkStorage,
+    // Ordinary writes need no extra allocation. Keep exceptional provenance
+    // here so freeze, spill and reload can change storage without losing it.
+    pages: Option<Box<PageDelta>>,
     /// When set, committed base bytes at offsets >= limit were truncated away before these writes.
     base_truncated_at: Option<usize>,
     /// Tracks whether `(ino, cidx)` is currently queued in `WriteState::ram_spill_queue`
@@ -567,9 +683,57 @@ impl DirtyChunk {
     fn new_ram() -> Self {
         Self {
             storage: ChunkStorage::Ram(DirtySpans::default()),
+            pages: None,
             base_truncated_at: None,
             in_spill_queue: false,
         }
+    }
+
+    fn page_delta(&self) -> PageDelta {
+        if let Some(pages) = &self.pages {
+            return **pages;
+        }
+        let mut pages = PageDelta::default();
+        let mut add = |s, len| pages.record(s, len, DirectMtimeMode::Now);
+        match &self.storage {
+            ChunkStorage::Ram(spans) => {
+                for (&s, data) in &spans.spans {
+                    add(s, data.len());
+                }
+            }
+            ChunkStorage::Frozen(spans) | ChunkStorage::Spilling { spans, .. } => {
+                for (&s, data) in &spans.spans {
+                    add(s, data.len());
+                }
+            }
+            ChunkStorage::Spilled { spans_meta, .. } => {
+                for &(s, len) in spans_meta {
+                    add(s, len);
+                }
+            }
+        }
+        pages
+    }
+
+    /// Called before inserting bytes. A punch modifies allocation only for
+    /// complete pages; partially zeroed edges retain their prior state.
+    fn mark_pages(&mut self, offset: usize, len: usize, mode: DirectMtimeMode) {
+        if matches!(mode, DirectMtimeMode::Punch | DirectMtimeMode::PunchTail) {
+            if self.pages.is_none() {
+                self.pages = Some(Box::new(self.page_delta()));
+            }
+        } else if offset == 0 && len == CHUNK {
+            self.pages = None;
+        }
+        if let Some(pages) = &mut self.pages {
+            pages.record(offset, len, mode);
+        }
+    }
+
+    fn merge_older_pages(&mut self, mut older: PageDelta, keep_len: usize) {
+        older.truncate(keep_len);
+        older.overlay(self.page_delta());
+        self.pages = Some(Box::new(older));
     }
 
     fn ram_bytes(&self) -> u64 {
@@ -593,6 +757,22 @@ impl DirtyChunk {
             ChunkStorage::Ram(_) | ChunkStorage::Frozen(_) | ChunkStorage::Spilling { .. } => 0,
             ChunkStorage::Spilled { disk_bytes, .. } => *disk_bytes,
         }
+    }
+
+    /// Only a proven zero base avoids a read of the old 1 MiB chunk. Even
+    /// here a sparse write can require zero fill up to the end of its span.
+    fn materialized_bound(&self) -> u64 {
+        if self.base_truncated_at == Some(0) {
+            self.max_end() as u64
+        } else {
+            CHUNK as u64
+        }
+    }
+
+    /// Retain the original dirty/spill bound as well as the RMW bound.
+    fn wave_cost(&self) -> u64 {
+        self.materialized_bound()
+            .max(self.ram_bytes().saturating_add(self.disk_bytes()))
     }
 
     fn is_full_chunk(&self) -> bool {
@@ -756,8 +936,9 @@ struct DirtyInode {
     mtime_ns: u64,
     last_touched: Instant,
     mount_id: u64,
-    /// Incremental count of full 1 MiB chunks in `chunks` for O(1) background flush eligibility.
-    full_chunk_count: usize,
+    /// Exact ordered index, one key per full MiB. A blocked full overwrite
+    /// cannot force each stripe to rescan a long prefix of partial chunks.
+    full_chunks: BTreeSet<u64>,
     /// Key inside `WriteState::dirty_touch_order` (`0` when not currently in `st.dirty`).
     touch_seq: u64,
 }
@@ -773,15 +954,55 @@ impl DirtyInode {
             mtime_ns,
             last_touched: Instant::now(),
             mount_id,
-            full_chunk_count: 0,
+            full_chunks: BTreeSet::new(),
             touch_seq: 0,
         }
     }
 
-    fn recompute_full_chunk_count(&mut self) -> usize {
-        let count = self.chunks.values().filter(|dc| dc.is_full_chunk()).count();
-        self.full_chunk_count = count;
-        count
+    fn rebuild_full_chunks(&mut self) {
+        self.full_chunks = self.chunks.iter()
+            .filter_map(|(&idx, dc)| dc.is_full_chunk().then_some(idx))
+            .collect();
+    }
+
+    /// Scan at most the next wave plus one chunk, even for a very large
+    /// sparse inode. Never sum the whole remaining suffix on each split.
+    fn whole_wave_cost(&self, remaining_bytes: u64, remaining_chunks: usize) -> Option<u64> {
+        if self.chunks.len() > remaining_chunks {
+            return None;
+        }
+        let mut bytes = 0u64;
+        for chunk in self.chunks.values() {
+            bytes = bytes.checked_add(chunk.wave_cost())?;
+            if bytes > remaining_bytes {
+                return None;
+            }
+        }
+        Some(bytes)
+    }
+
+    /// Select only the keys this stripe can take. A full chunk skipped
+    /// because of an outstanding write must be reconsidered on the next pass.
+    fn full_key_prefix(
+        &self,
+        inflight: Option<&InodeInflightState>,
+        mut remaining: u64,
+    ) -> Vec<u64> {
+        let mut keys = Vec::new();
+        for &idx in &self.full_chunks {
+            if inflight.is_some_and(|state| state.chunks.contains(&idx)) {
+                continue;
+            }
+            let Some(left) = remaining.checked_sub(self.chunks[&idx].wave_cost()) else {
+                break;
+            };
+            keys.push(idx);
+            remaining = left;
+            if remaining < CHUNK as u64 {
+                break;
+            }
+        }
+        keys
     }
 
     /// True if this dirty inode must flush as an exclusive single-wave barrier (cannot be
@@ -823,12 +1044,41 @@ struct FlushingBatch {
     saw_concurrent_waves: AtomicBool,
     /// Total dirty payload bytes accounted to `WriteState::inflight_bytes`.
     bytes_accounted: u64,
+    claim_metrics: Arc<Metrics>,
+    /// Upper bound on the final materialized chunk payloads. This can
+    /// exceed bytes_accounted by CHUNK / dirty-span-size for sparse writes.
+    materialized_bound: u64,
+    /// The serial overlay loop can temporarily retain one old Vec during
+    /// growth or truncation. Charge this up front, never while holding permits.
+    needs_rmw_scratch: bool,
     /// Effective pack size ceiling for this wave (adaptive 4 MiB / 8 MiB striping for large
     /// single-inode streams, bounded by `DataEngine::pack_limit`).
     adaptive_pack_limit: usize,
     /// True when this wave belongs to a streaming large-inode flush (`>= 16 MiB` total stream),
     /// so even smaller trailing waves skip Tier-3 write-time NVMe CAS admission.
     skip_write_disk_cache: bool,
+}
+
+impl Drop for FlushingBatch {
+    fn drop(&mut self) {
+        self.claim_metrics.flush_claimed_bytes
+            .fetch_sub(self.bytes_accounted, Ordering::Relaxed);
+        self.claim_metrics.flush_claimed_batches.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct MaterializationGuard<'a> {
+    _permit: tokio::sync::SemaphorePermit<'a>,
+    metrics: &'a Metrics,
+    bytes: u64,
+}
+
+impl Drop for MaterializationGuard<'_> {
+    fn drop(&mut self) {
+        self.metrics
+            .flush_materialization_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 struct BarrierWaiter {
@@ -1275,7 +1525,7 @@ struct WriteState {
     /// eligibility / sleep-hint queries and oldest-first spill fallback.
     dirty_touch_order: BTreeMap<u64, (u64, Instant)>,
     next_touch_seq: u64,
-    /// Inodes in `dirty` that currently have `full_chunk_count > 0` for O(1) background flush checks.
+    /// Inodes in `dirty` that currently have `!full_chunks.is_empty()` for O(1) background flush checks.
     full_chunk_dirty_inos: HashSet<u64>,
     /// FIFO queue of `(ino, chunk_index)` candidates in `Ram`/`Frozen` storage for O(1) bounded spill selection.
     ram_spill_queue: VecDeque<(u64, u64)>,
@@ -1376,7 +1626,7 @@ impl WriteState {
     }
 
     fn sync_dirty_full_flag(&mut self, ino: u64) {
-        let has_full = self.dirty.get(&ino).is_some_and(|di| di.full_chunk_count > 0);
+        let has_full = self.dirty.get(&ino).is_some_and(|di| !di.full_chunks.is_empty());
         if has_full {
             self.full_chunk_dirty_inos.insert(ino);
         } else {
@@ -1386,6 +1636,9 @@ impl WriteState {
 
     fn compact_ram_spill_queue(&mut self) {
         let dirty = &self.dirty;
+        // A claim/discard followed by a new write to the same key makes
+        // old queue entries look live again. Keep just the first position.
+        let mut seen = HashSet::new();
         self.ram_spill_queue.retain(|&(ino, cidx)| {
             dirty
                 .get(&ino)
@@ -1393,6 +1646,7 @@ impl WriteState {
                 .is_some_and(|dc| {
                     dc.in_spill_queue
                         && matches!(dc.storage, ChunkStorage::Ram(_) | ChunkStorage::Frozen(_))
+                        && seen.insert((ino, cidx))
                 })
         });
         if self.ram_spill_queue.capacity() > 4096
@@ -1405,23 +1659,23 @@ impl WriteState {
 
     fn push_ram_spill_candidate(&mut self, ino: u64, cidx: u64) {
         let limit = self.dirty_chunk_count.saturating_mul(2).max(4096);
+        self.ram_spill_queue.push_back((ino, cidx));
         if self.ram_spill_queue.len() >= limit {
             self.compact_ram_spill_queue();
         }
-        self.ram_spill_queue.push_back((ino, cidx));
     }
 
     fn insert_dirty_inode(&mut self, ino: u64, mut di: DirtyInode) {
         if let Some(old) = self.remove_dirty_inode(ino) {
             let _ = old;
         }
-        di.recompute_full_chunk_count();
+        di.rebuild_full_chunks();
         let seq = self.next_touch_seq;
         self.next_touch_seq = self.next_touch_seq.wrapping_add(1).max(1);
         di.touch_seq = seq;
         let touched = di.last_touched;
         let chunks_len = di.chunks.len();
-        let has_full = di.full_chunk_count > 0;
+        let has_full = !di.full_chunks.is_empty();
         let mut to_enqueue = Vec::new();
         for (&cidx, dc) in &mut di.chunks {
             if matches!(dc.storage, ChunkStorage::Ram(_) | ChunkStorage::Frozen(_)) {
@@ -1532,7 +1786,7 @@ impl WriteState {
     /// without violating POSIX safety invariants:
     /// - no `inflight_enoent` retry or `flush_held_inos` active on `ino`,
     /// - `!di.blocks_concurrent_multi_wave()` (`!exact_size`, `mtime_mode != Set`,
-    ///   `truncated_to <= 0`) and `di.full_chunk_count > 0`,
+    ///   `truncated_to <= 0`) and `!di.full_chunks.is_empty()`,
     /// - if waves are already in flight on `ino`, `!has_barrier_wave`,
     ///   `waves < MAX_SINGLE_INODE_CONCURRENT_WAVES`, and at least one full chunk is
     ///   strictly disjoint from currently in-flight chunk indices.
@@ -1543,7 +1797,7 @@ impl WriteState {
         let Some(di) = self.dirty.get(&ino) else {
             return false;
         };
-        if di.blocks_concurrent_multi_wave() || di.full_chunk_count == 0 {
+        if di.blocks_concurrent_multi_wave() || di.full_chunks.is_empty() {
             return false;
         }
         match self.inflight_inos.get(&ino) {
@@ -1552,9 +1806,9 @@ impl WriteState {
                 !s.has_barrier_wave
                     && s.waves < MAX_SINGLE_INODE_CONCURRENT_WAVES
                     && di
-                        .chunks
+                        .full_chunks
                         .iter()
-                        .any(|(cidx, dc)| dc.is_full_chunk() && !s.chunks.contains(cidx))
+                        .any(|cidx| !s.chunks.contains(cidx))
             }
         }
     }
@@ -1805,6 +2059,13 @@ impl WriteState {
             .saturating_add(self.pending_enoent_bytes as u64)
     }
 
+    /// Both preflight and the final locked admission must count claimed waves.
+    /// Zero disables the limit. Subtraction also rejects an oversized first write.
+    fn exceeds_dirty_cap(&self, limit: u64, incoming: u64) -> bool {
+        let used = self.total_dirty_bytes().saturating_add(self.inflight_bytes);
+        limit != 0 && incoming > limit.saturating_sub(used)
+    }
+
     fn queued_dirty_bytes(&self) -> u64 {
         self.ram_dirty_bytes.saturating_add(self.staged_disk_bytes)
     }
@@ -2030,6 +2291,30 @@ enum WaveTarget<'a> {
     Set(&'a [u64]),
 }
 
+// A wave may remove inodes and therefore cannot hold an iterator into the
+// dirty map. Seek by key instead of materializing all dirty keys every time.
+impl WaveTarget<'_> {
+    fn next_key(&self, st: &WriteState, cursor: &mut Option<u64>) -> Option<u64> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let key = match self {
+            Self::All => match *cursor {
+                None => *st.dirty.first_key_value()?.0,
+                Some(last) => *st.dirty.range((Excluded(last), Unbounded)).next()?.0,
+            },
+            Self::Single(ino) if cursor.is_none() => *ino,
+            Self::Single(_) => return None,
+            Self::Set(inos) => {
+                let index = cursor.unwrap_or(0);
+                let key = *inos.get(index as usize)?;
+                *cursor = Some(index + 1);
+                return Some(key);
+            }
+        };
+        *cursor = Some(key);
+        Some(key)
+    }
+}
+
 /// RAII guard preventing background or barrier flushes from draining `ino` across a
 /// server truncate RPC (`R2-P0-3`). While held, `DataEngine::truncate` and
 /// `DataEngine::stage_truncate_tail_chunk` are allowed to proceed, and dropping the guard
@@ -2197,6 +2482,12 @@ impl Drop for InflightBatchGuard {
                                     if let (Some(mut old_spans), Some(new_spans)) =
                                         (old_spans_opt, new_spans_opt)
                                     {
+                                        if old_dc.pages.is_some() || newer_dc.pages.is_some() {
+                                            newer_dc.merge_older_pages(
+                                                old_dc.page_delta(),
+                                                newer_dc.base_truncated_at.unwrap_or(CHUNK),
+                                            );
+                                        }
                                         if let Some(lim) = newer_dc.base_truncated_at {
                                             old_spans.truncate(lim);
                                         }
@@ -2217,11 +2508,9 @@ impl Drop for InflightBatchGuard {
                                         };
                                         let now_full = newer_dc.is_full_chunk();
                                         if now_full && !was_full {
-                                            newer_di.full_chunk_count =
-                                                newer_di.full_chunk_count.saturating_add(1);
+                                            newer_di.full_chunks.insert(cidx);
                                         } else if !now_full && was_full {
-                                            newer_di.full_chunk_count =
-                                                newer_di.full_chunk_count.saturating_sub(1);
+                                            newer_di.full_chunks.remove(&cidx);
                                         }
                                         if !newer_dc.in_spill_queue {
                                             newer_dc.in_spill_queue = true;
@@ -2237,8 +2526,7 @@ impl Drop for InflightBatchGuard {
                                 } else {
                                     let mut restored_dc = old_dc.clone();
                                     if restored_dc.is_full_chunk() {
-                                        newer_di.full_chunk_count =
-                                            newer_di.full_chunk_count.saturating_add(1);
+                                        newer_di.full_chunks.insert(cidx);
                                     }
                                     if matches!(
                                         restored_dc.storage,
@@ -2349,6 +2637,7 @@ struct WaveFinalDetail {
 }
 
 enum TryWriteErr {
+    DirtyCap,
     MissingSpills(Vec<(u64, Arc<SpillFile>)>),
     NeedsAsync,
 }
@@ -2576,6 +2865,7 @@ pub struct DataEngine {
     prefetch_sem: Arc<Semaphore>,
     prefetch_inflight: Arc<Mutex<HashSet<(u64, u64)>>>,
     bg_flush_sem: Arc<Semaphore>,
+    flush_materialization: Semaphore,
     flush_trigger: Arc<Notify>,
     inflight_done: Arc<Notify>,
     barrier_coalescer: Mutex<BarrierCoalescerState>,
@@ -2670,6 +2960,9 @@ impl DataEngine {
             InflightDataBudget::new(cfg.max_inflight_data_bytes, Arc::clone(&metrics));
 
         metrics
+            .flush_materialization_limit_bytes
+            .store(FLUSH_MATERIALIZATION_LIMIT, Ordering::Relaxed);
+        metrics
             .ram_read_limit_bytes
             .store(cfg.ram_read_bytes, Ordering::Relaxed);
         metrics
@@ -2678,6 +2971,9 @@ impl DataEngine {
         metrics
             .disk_cache_limit_bytes
             .store(cfg.disk_cache_bytes, Ordering::Relaxed);
+        metrics
+            .disk_cache_on_write
+            .store(u64::from(cfg.disk_cache_on_write), Ordering::Relaxed);
         metrics
             .max_spill_limit_bytes
             .store(cfg.max_spill_bytes, Ordering::Relaxed);
@@ -2727,6 +3023,7 @@ impl DataEngine {
             prefetch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PREFETCH_JOBS)),
             prefetch_inflight: Arc::new(Mutex::new(HashSet::new())),
             bg_flush_sem: Arc::new(Semaphore::new(MAX_BG_FLUSH_CONCURRENCY)),
+            flush_materialization: Semaphore::new(FLUSH_MATERIALIZATION_LIMIT as usize),
             flush_trigger: Arc::new(Notify::new()),
             inflight_done: Arc::new(Notify::new()),
             barrier_coalescer: Mutex::new(BarrierCoalescerState {
@@ -3046,9 +3343,9 @@ impl DataEngine {
             };
             let now_full = dc.is_full_chunk();
             if now_full && !was_full {
-                di.full_chunk_count = di.full_chunk_count.saturating_add(1);
+                di.full_chunks.insert(cidx);
             } else if !now_full && was_full {
-                di.full_chunk_count = di.full_chunk_count.saturating_sub(1);
+                di.full_chunks.remove(&cidx);
             }
             if !dc.in_spill_queue && matches!(dc.storage, ChunkStorage::Ram(_)) {
                 dc.in_spill_queue = true;
@@ -3284,6 +3581,9 @@ impl DataEngine {
         if offset.checked_add(data.len() as u64).is_none() {
             return Some(Err(Error::new(libc::EFBIG, "write offset overflow")));
         }
+        if let Err(err) = PageDelta::validate_write(data, mtime_mode) {
+            return Some(Err(err));
+        }
         if self.rss_hard_backpressure.load(Ordering::Acquire)
             || self.qos.has_write_limits()
             || self.cfg.max_inflight_data_bytes > 0
@@ -3313,7 +3613,9 @@ impl DataEngine {
             &mut preloaded,
         ) {
             Ok(done) => done,
-            Err(TryWriteErr::NeedsAsync | TryWriteErr::MissingSpills(_)) => return None,
+            Err(TryWriteErr::DirtyCap | TryWriteErr::NeedsAsync | TryWriteErr::MissingSpills(_)) => {
+                return None;
+            }
         };
         debug_assert!(dropped_files.is_empty());
         debug_assert!(spill_jobs.is_empty());
@@ -3349,6 +3651,7 @@ impl DataEngine {
         let _end_off = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| Error::new(libc::EFBIG, "write offset overflow"))?;
+        PageDelta::validate_write(data, mtime_mode)?;
 
         let has_cached_plan = self.meta.is_read_plan_cached(ino);
         let stage_has_space = self.cache.has_stage_free_floor(data.len() as u64);
@@ -3368,6 +3671,10 @@ impl DataEngine {
                 &mut preloaded,
             ) {
                 Ok(done) => break done,
+                Err(TryWriteErr::DirtyCap) => {
+                    self.flush_trigger.notify_one();
+                    return Err(Error::new(libc::EBUSY, "max_dirty_bytes_total cap reached"));
+                }
                 Err(TryWriteErr::MissingSpills(missing)) => {
                     // Load spilled chunks strictly OUTSIDE `self.state.lock()`, holding
                     // `Arc<SpillFile>` alive across the disk read.
@@ -3423,6 +3730,11 @@ impl DataEngine {
         let _end_off = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| Error::new(libc::EFBIG, "write offset overflow"))?;
+        PageDelta::validate_write(data, mtime_mode)?;
+
+        if self.cfg.max_dirty_bytes_total != 0 && data.len() as u64 > self.cfg.max_dirty_bytes_total {
+            return Err(Error::new(libc::EBUSY, "write exceeds max_dirty_bytes_total"));
+        }
 
         // Lock-free 5-dimensional QoS pacing (`write_iops` + `write_bps`).
         if self.qos.has_write_limits() {
@@ -3440,10 +3752,59 @@ impl DataEngine {
             .acquire(data.len() as u64, bp_timeout)
             .await?;
 
+        let hard_deadline = Instant::now() + bp_timeout;
+        'admit: loop {
+            let stage_has_space = self
+                .wait_for_write_admission(data.len() as u64, hard_deadline)
+                .await?;
+            let has_cached_plan = self.meta.is_read_plan_cached(ino);
+            let mut preloaded: HashMap<(u64, PathBuf), DirtySpans> = HashMap::new();
+            let (dropped_files, spill_jobs, should_notify) = loop {
+                match self.try_apply_write_locked(
+                    ino,
+                    offset,
+                    data,
+                    mtime_mode,
+                    mtime_ns,
+                    mount_id,
+                    fresh_inode,
+                    has_cached_plan,
+                    stage_has_space,
+                    false,
+                    &mut preloaded,
+                ) {
+                    Ok(done) => break done,
+                    Err(TryWriteErr::DirtyCap) => {
+                        // A concurrent write won capacity after preflight or spill I/O.
+                        // Release stale preloads and retry without recharging QoS.
+                        if Instant::now() >= hard_deadline {
+                            self.metrics
+                                .dirty_backpressure_timeouts_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Err(Error::new(libc::EBUSY, "max_dirty_bytes_total cap reached"));
+                        }
+                        continue 'admit;
+                    }
+                    Err(TryWriteErr::MissingSpills(missing)) => {
+                        for (cidx, file) in missing {
+                            let key_path = file.path.clone();
+                            let spans = load_spill_file_async(file).await?;
+                            preloaded.insert((cidx, key_path), spans);
+                        }
+                    }
+                    Err(TryWriteErr::NeedsAsync) => unreachable!("sync_only is false"),
+                }
+            };
+
+            self.finish_write_post_lock(ino, data.len(), dropped_files, spill_jobs, should_notify);
+            return Ok(data.len());
+        }
+    }
+
+    async fn wait_for_write_admission(&self, bytes: u64, hard_deadline: Instant) -> Result<bool> {
         // Hard RSS / max_dirty_bytes_total / max_spill_bytes / disk-free-floor backpressure
         // gate with bounded `dirty_backpressure_timeout_ms` deadline.
-        let hard_deadline = Instant::now() + bp_timeout;
-        let mut stage_has_space = self.cache.has_stage_free_floor(data.len() as u64);
+        let mut stage_has_space = self.cache.has_stage_free_floor(bytes);
         loop {
             let spill_notified = self.spill_done.notified();
             let inflight_notified = self.inflight_done.notified();
@@ -3459,22 +3820,18 @@ impl DataEngine {
             let spill_used = self.spill_used_bytes.load(Ordering::Acquire);
             let (exceeds_dirty_cap, spill_capped_and_ram_full, any_inflight_bos, has_dirty) = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let total_dirty = st.total_dirty_bytes().saturating_add(st.inflight_bytes);
                 let inflight_spilled = spill_used.saturating_sub(st.staged_disk_bytes);
                 let inflight_ram = st.inflight_bytes.saturating_sub(inflight_spilled);
                 let ram_used = st
                     .ram_dirty_bytes
                     .saturating_add(st.pending_enoent_bytes as u64)
                     .saturating_add(inflight_ram);
-                let dirty_cap_hit = self.cfg.max_dirty_bytes_total > 0
-                    && total_dirty > 0
-                    && total_dirty.saturating_add(data.len() as u64)
-                        > self.cfg.max_dirty_bytes_total;
+                let dirty_cap_hit = st.exceeds_dirty_cap(self.cfg.max_dirty_bytes_total, bytes);
                 let spill_cannot_accept = self.cfg.max_spill_bytes == 0
-                    || spill_used.saturating_add(data.len() as u64) > self.cfg.max_spill_bytes
+                    || spill_used.saturating_add(bytes) > self.cfg.max_spill_bytes
                     || !stage_has_space;
                 let spill_cap_hit = ram_used > 0
-                    && ram_used.saturating_add(data.len() as u64) > self.cfg.ram_write_bytes
+                    && ram_used.saturating_add(bytes) > self.cfg.ram_write_bytes
                     && spill_cannot_accept;
                 (
                     dirty_cap_hit,
@@ -3524,7 +3881,7 @@ impl DataEngine {
                 })
                 .await;
             }
-            stage_has_space = self.cache.has_stage_free_floor(data.len() as u64);
+            stage_has_space = self.cache.has_stage_free_floor(bytes);
         }
 
         // Soft streaming RAM backpressure before NVMe spill: when an active BOS upload wave
@@ -3544,7 +3901,7 @@ impl DataEngine {
                     .ram_dirty_bytes
                     .saturating_add(st.pending_enoent_bytes as u64);
                 st.inflight_bytes > 0
-                    && ram_used.saturating_add(data.len() as u64) > streaming_backpressure_bytes
+                    && ram_used.saturating_add(bytes) > streaming_backpressure_bytes
             };
             if !need_soft_wait {
                 break;
@@ -3581,7 +3938,7 @@ impl DataEngine {
                     && (st.spilling_ram_bytes >= max_ram_bytes || ram_used > max_ram_bytes);
                 let backoff_wait = st.ram_dirty_bytes > 0
                     && ((spill_in_backoff
-                        && ram_used.saturating_add(data.len() as u64) > max_ram_bytes)
+                        && ram_used.saturating_add(bytes) > max_ram_bytes)
                         || (in_flight_spills == 0 && ram_used > max_ram_bytes));
                 let hard_ram_wait = !spill_wait
                     && !backoff_wait
@@ -3623,37 +3980,7 @@ impl DataEngine {
             }
             break;
         }
-
-        let has_cached_plan = self.meta.is_read_plan_cached(ino);
-        let mut preloaded: HashMap<(u64, PathBuf), DirtySpans> = HashMap::new();
-        let (dropped_files, spill_jobs, should_notify) = loop {
-            match self.try_apply_write_locked(
-                ino,
-                offset,
-                data,
-                mtime_mode,
-                mtime_ns,
-                mount_id,
-                fresh_inode,
-                has_cached_plan,
-                stage_has_space,
-                false,
-                &mut preloaded,
-            ) {
-                Ok(done) => break done,
-                Err(TryWriteErr::MissingSpills(missing)) => {
-                    for (cidx, file) in missing {
-                        let key_path = file.path.clone();
-                        let spans = load_spill_file_async(file).await?;
-                        preloaded.insert((cidx, key_path), spans);
-                    }
-                }
-                Err(TryWriteErr::NeedsAsync) => unreachable!("sync_only is false"),
-            }
-        };
-
-        self.finish_write_post_lock(ino, data.len(), dropped_files, spill_jobs, should_notify);
-        Ok(data.len())
+        Ok(stage_has_space)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3671,22 +3998,25 @@ impl DataEngine {
         sync_only: bool,
         preloaded: &mut HashMap<(u64, PathBuf), DirtySpans>,
     ) -> std::result::Result<(Vec<Arc<SpillFile>>, Vec<SpillJob>, bool), TryWriteErr> {
+        let page_mode = mtime_mode;
+        let mtime_mode = match page_mode {
+            DirectMtimeMode::Punch | DirectMtimeMode::PunchTail => DirectMtimeMode::Set,
+            mode => mode,
+        };
         let end_off = offset + data.len() as u64;
         let start_cidx = offset / (CHUNK as u64);
         let end_cidx = (end_off - 1) / (CHUNK as u64);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
+        // Admission and mutation share this lock, even after an async spill reload.
+        // A rejected write must not consume fresh or pending state.
+        if st.exceeds_dirty_cap(self.cfg.max_dirty_bytes_total, data.len() as u64) {
+            return Err(TryWriteErr::DirtyCap);
+        }
         if sync_only {
             let ram_used = st
                 .ram_dirty_bytes
                 .saturating_add(st.pending_enoent_bytes as u64);
-            let total_dirty = st.total_dirty_bytes().saturating_add(st.inflight_bytes);
-            if self.cfg.max_dirty_bytes_total > 0
-                && total_dirty > 0
-                && total_dirty.saturating_add(data.len() as u64) > self.cfg.max_dirty_bytes_total
-            {
-                return Err(TryWriteErr::NeedsAsync);
-            }
             // Hard backpressure: in-flight spills or total RAM already saturate budget, or
             // spill is in ENOSPC backoff, or streaming soft backpressure applies.
             if (self.in_flight_spills.load(Ordering::Acquire) > 0
@@ -3889,6 +4219,12 @@ impl DataEngine {
                     // Seed or merge the full pending chunk bytes beneath any newer spans
                     // so unwritten bytes in this chunk are always preserved.
                     if !full_overwrite {
+                        let keep = if is_new_chunk {
+                            old_pending.bytes.len()
+                        } else {
+                            chunk.base_truncated_at.unwrap_or(old_pending.bytes.len())
+                        };
+                        chunk.merge_older_pages(PageDelta::from_commit(&old_pending.write), keep);
                         if let ChunkStorage::Ram(ref mut spans) = chunk.storage {
                             if is_new_chunk {
                                 ram_delta += spans.insert(0, &old_pending.bytes) as i64;
@@ -3914,14 +4250,15 @@ impl DataEngine {
                         chunk.base_truncated_at = Some(0);
                     }
                 }
+                chunk.mark_pages(inside, take, page_mode);
                 if let ChunkStorage::Ram(ref mut spans) = chunk.storage {
                     ram_delta += spans.insert(inside, &data[src_off..src_off + take]) as i64;
                 }
                 let now_full = chunk.is_full_chunk();
                 if now_full && !was_full {
-                    inode.full_chunk_count = inode.full_chunk_count.saturating_add(1);
+                    inode.full_chunks.insert(cidx);
                 } else if !now_full && was_full {
-                    inode.full_chunk_count = inode.full_chunk_count.saturating_sub(1);
+                    inode.full_chunks.remove(&cidx);
                 }
                 if !chunk.in_spill_queue && matches!(chunk.storage, ChunkStorage::Ram(_)) {
                     chunk.in_spill_queue = true;
@@ -4358,8 +4695,7 @@ impl DataEngine {
                             if let Some(dc) = inode.chunks.remove(&k) {
                                 dropped_dirty_chunks += 1;
                                 if dc.is_full_chunk() {
-                                    inode.full_chunk_count =
-                                        inode.full_chunk_count.saturating_sub(1);
+                                    inode.full_chunks.remove(&k);
                                 }
                                 ram_freed += dc.ram_bytes();
                                 spilling_freed += dc.spilling_ram_bytes();
@@ -4395,6 +4731,9 @@ impl DataEngine {
                                     }
                                 }
                                 let mut drop_boundary = false;
+                                if let Some(pages) = &mut dc.pages {
+                                    pages.truncate(boundary_off);
+                                }
                                 if let ChunkStorage::Ram(ref mut spans) = dc.storage {
                                     ram_freed += spans.truncate(boundary_off) as u64;
                                     if spans.is_empty() {
@@ -4405,17 +4744,14 @@ impl DataEngine {
                                     inode.chunks.remove(&boundary_chunk);
                                     dropped_dirty_chunks += 1;
                                     if was_full {
-                                        inode.full_chunk_count =
-                                            inode.full_chunk_count.saturating_sub(1);
+                                        inode.full_chunks.remove(&boundary_chunk);
                                     }
                                 } else {
                                     let now_full = dc.is_full_chunk();
                                     if was_full && !now_full {
-                                        inode.full_chunk_count =
-                                            inode.full_chunk_count.saturating_sub(1);
+                                        inode.full_chunks.remove(&boundary_chunk);
                                     } else if !was_full && now_full {
-                                        inode.full_chunk_count =
-                                            inode.full_chunk_count.saturating_add(1);
+                                        inode.full_chunks.insert(boundary_chunk);
                                     }
                                     if !dc.in_spill_queue
                                         && matches!(dc.storage, ChunkStorage::Ram(_))
@@ -4481,6 +4817,10 @@ impl DataEngine {
                                     let _ = dc.ensure_ram_mut();
                                     // Merge pending boundary bytes beneath newer partial dirty spans so
                                     // unwritten prefix/suffix bytes within `[0..keep_len)` are never lost.
+                                    dc.merge_older_pages(
+                                        PageDelta::from_commit(&bp.write),
+                                        dc.base_truncated_at.unwrap_or(keep_len).min(keep_len),
+                                    );
                                     if let ChunkStorage::Ram(ref mut spans) = dc.storage {
                                         let prev_len = spans.byte_len() as u64;
                                         let mut merged = DirtySpans::default();
@@ -4504,11 +4844,9 @@ impl DataEngine {
                                     }
                                     let now_full = dc.is_full_chunk();
                                     if now_full && !was_full {
-                                        inode.full_chunk_count =
-                                            inode.full_chunk_count.saturating_add(1);
+                                        inode.full_chunks.insert(boundary_chunk);
                                     } else if !now_full && was_full {
-                                        inode.full_chunk_count =
-                                            inode.full_chunk_count.saturating_sub(1);
+                                        inode.full_chunks.remove(&boundary_chunk);
                                     }
                                     if !dc.in_spill_queue
                                         && matches!(dc.storage, ChunkStorage::Ram(_))
@@ -4519,12 +4857,12 @@ impl DataEngine {
                                 } else {
                                     let mut dc = DirtyChunk::new_ram();
                                     dc.base_truncated_at = Some(0);
+                                    dc.merge_older_pages(PageDelta::from_commit(&bp.write), keep_len);
                                     if let ChunkStorage::Ram(ref mut spans) = dc.storage {
                                         ram_added += spans.insert(0, &bp.bytes[..keep_len]) as u64;
                                     }
                                     if dc.is_full_chunk() {
-                                        inode.full_chunk_count =
-                                            inode.full_chunk_count.saturating_add(1);
+                                        inode.full_chunks.insert(boundary_chunk);
                                     }
                                     dc.in_spill_queue = true;
                                     enqueue_boundary = true;
@@ -4666,9 +5004,14 @@ impl DataEngine {
                 if mount_id != 0 {
                     inode.mount_id = mount_id;
                 }
+                // The server has already truncated the inode. Bytes copied
+                // from its retained prefix are not newly allocated pages.
+                let mut pages = PageDelta::default();
                 if let Some(old_dc) = inode.chunks.remove(&tail_cidx) {
+                    pages = old_dc.page_delta();
+                    pages.truncate(take);
                     if old_dc.is_full_chunk() {
-                        inode.full_chunk_count = inode.full_chunk_count.saturating_sub(1);
+                        inode.full_chunks.remove(&tail_cidx);
                     }
                     ram_delta -= old_dc.ram_bytes() as i64;
                     spilling_delta -= old_dc.spilling_ram_bytes() as i64;
@@ -4683,11 +5026,12 @@ impl DataEngine {
                 ram_delta += spans.insert(0, &tail_bytes[..take]) as i64;
                 let new_dc = DirtyChunk {
                     storage: ChunkStorage::Ram(spans),
+                    pages: Some(Box::new(pages)),
                     base_truncated_at: Some(0),
                     in_spill_queue: true,
                 };
                 if new_dc.is_full_chunk() {
-                    inode.full_chunk_count = inode.full_chunk_count.saturating_add(1);
+                    inode.full_chunks.insert(tail_cidx);
                 }
                 inode.chunks.insert(tail_cidx, new_dc);
                 inode.max_size = new_size;
@@ -4744,6 +5088,9 @@ impl DataEngine {
         mtime_mode: DirectMtimeMode,
         mtime_ns: u64,
     ) -> Result<()> {
+        if matches!(mtime_mode, DirectMtimeMode::Punch | DirectMtimeMode::PunchTail) {
+            return Err(Error::new(libc::EINVAL, "punch requires a zeroing write"));
+        }
         if ino == 0 || !self.has_dirty_inode(ino) {
             return Ok(());
         }
@@ -5773,21 +6120,6 @@ impl DataEngine {
         only_full_chunks_mode: bool,
     ) -> (BTreeMap<u64, DirtyInode>, HashSet<u64>, usize, bool, bool) {
         let holdback = !is_barrier && holdback_young_partials;
-        let keys: Vec<u64> = match target {
-            WaveTarget::All => st.dirty.keys().copied().collect(),
-            WaveTarget::Single(ino) => {
-                if st.dirty.contains_key(&ino) {
-                    vec![ino]
-                } else {
-                    Vec::new()
-                }
-            }
-            WaveTarget::Set(inos) => inos
-                .iter()
-                .copied()
-                .filter(|ino| st.dirty.contains_key(ino))
-                .collect(),
-        };
 
         let now = Instant::now();
         let (emergency_ram_pressure, emergency_partial_pressure) = if holdback {
@@ -5800,17 +6132,30 @@ impl DataEngine {
             let ram_pressure = total_dirty >= self.cfg.ram_write_bytes;
             let partial_pressure = if ram_pressure {
                 true
+            } else if only_full_chunks_mode
+                || st.dirty.len() == st.full_chunk_dirty_inos.len()
+                || st.queued_dirty_bytes() < emergency_partial_bytes
+            {
+                // Partial pressure affects only inodes with no full chunks.
+                false
             } else {
                 let mut partial_bytes = 0u64;
-                for &k in &keys {
+                let mut cursor = None;
+                'pressure: while let Some(k) = target.next_key(st, &mut cursor) {
                     if st.is_ino_inflight(k) {
                         continue;
                     }
                     if let Some(di) = st.dirty.get(&k) {
+                        if di.full_chunks.len() == di.chunks.len() {
+                            continue;
+                        }
                         for dc in di.chunks.values() {
                             if !dc.is_full_chunk() {
                                 partial_bytes = partial_bytes
                                     .saturating_add(dc.ram_bytes() + dc.disk_bytes());
+                                if partial_bytes >= emergency_partial_bytes {
+                                    break 'pressure;
+                                }
                             }
                         }
                     }
@@ -5831,39 +6176,20 @@ impl DataEngine {
         let mut wave_chunks = 0usize;
         let mut blocked_by_inflight = false;
 
-        for k in keys {
+        let mut cursor = None;
+        while let Some(k) = target.next_key(st, &mut cursor) {
+            let Some(di) = st.dirty.get(&k) else {
+                continue;
+            };
             if st.inflight_enoent.contains_key(&k) || st.is_flush_held(k) {
                 blocked_by_inflight = true;
                 continue;
             }
-            let (di_bytes, di_chunks, full_bytes, full_chunks, is_young, di_blocks_multi_wave) =
-                match st.dirty.get(&k) {
-                    Some(di) => {
-                        let mut bytes = 0u64;
-                        let mut f_bytes = 0u64;
-                        let mut f_chunks = 0usize;
-                        for dc in di.chunks.values() {
-                            let cb = dc.ram_bytes() + dc.disk_bytes();
-                            bytes += cb;
-                            if dc.is_full_chunk() {
-                                f_bytes += cb;
-                                f_chunks += 1;
-                            }
-                        }
-                        let young = holdback
-                            && now.saturating_duration_since(di.last_touched)
-                                < PARTIAL_CHUNK_COALESCE_AGE;
-                        (
-                            bytes,
-                            di.chunks.len(),
-                            f_bytes,
-                            f_chunks,
-                            young,
-                            di.blocks_concurrent_multi_wave(),
-                        )
-                    }
-                    None => continue,
-                };
+            let di_chunks = di.chunks.len();
+            let full_chunks = di.full_chunks.len();
+            let is_young = holdback
+                && now.saturating_duration_since(di.last_touched) < PARTIAL_CHUNK_COALESCE_AGE;
+            let di_blocks_multi_wave = di.blocks_concurrent_multi_wave();
             if di_chunks == 0 {
                 st.remove_dirty_inode(k);
                 st.unmark_dirty_ref(k, 1, &self.dirty_ino_count, &self.active_inodes);
@@ -5883,19 +6209,8 @@ impl DataEngine {
                     blocked_by_inflight = true;
                     continue;
                 }
-                let disjoint_full_keys: Vec<u64> = st
-                    .dirty
-                    .get(&k)
-                    .map(|di| {
-                        di.chunks
-                            .iter()
-                            .filter(|(cidx, dc)| {
-                                dc.is_full_chunk() && !inflight_st.chunks.contains(cidx)
-                            })
-                            .map(|(&cidx, _)| cidx)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let disjoint_full_keys =
+                    di.full_key_prefix(Some(inflight_st), SINGLE_INODE_STRIPE_WAVE_BYTES);
                 if disjoint_full_keys.is_empty() {
                     blocked_by_inflight = true;
                     continue;
@@ -5908,7 +6223,6 @@ impl DataEngine {
                     st,
                     k,
                     &disjoint_full_keys,
-                    SINGLE_INODE_STRIPE_WAVE_BYTES,
                     &self.dirty_ino_count,
                     &self.active_inodes,
                 );
@@ -5946,28 +6260,21 @@ impl DataEngine {
                     MAX_FLUSH_BATCH_BYTES
                 };
                 if wave_chunks > 0
-                    && (wave_bytes + full_bytes.min(cap_bytes) > MAX_FLUSH_BATCH_BYTES
+                    && (wave_bytes + (full_chunks as u64 * CHUNK as u64).min(cap_bytes)
+                        > MAX_FLUSH_BATCH_BYTES
                         || wave_chunks + full_chunks > MAX_FLUSH_BATCH_CHUNKS)
                 {
                     break;
                 }
-                let full_keys: Vec<u64> = st
-                    .dirty
-                    .get(&k)
-                    .map(|di| {
-                        di.chunks
-                            .iter()
-                            .filter(|(_, dc)| dc.is_full_chunk())
-                            .map(|(&cidx, _)| cidx)
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let budget = (MAX_FLUSH_BATCH_BYTES.saturating_sub(wave_bytes)).min(cap_bytes);
+                let full_keys = di.full_key_prefix(None, budget);
+                if full_keys.is_empty() {
+                    break;
+                }
                 let (wave_di, taken_bytes, taken_count) = Self::extract_full_chunk_subset(
                     st,
                     k,
                     &full_keys,
-                    budget.max(CHUNK as u64),
                     &self.dirty_ino_count,
                     &self.active_inodes,
                 );
@@ -5988,12 +6295,10 @@ impl DataEngine {
                 continue;
             }
 
-            let fits_whole = di_bytes <= MAX_FLUSH_BATCH_BYTES
-                && di_chunks <= MAX_FLUSH_BATCH_CHUNKS
-                && (wave_chunks == 0
-                    || (wave_bytes + di_bytes <= MAX_FLUSH_BATCH_BYTES
-                        && wave_chunks + di_chunks <= MAX_FLUSH_BATCH_CHUNKS));
-            if fits_whole {
+            if let Some(di_bytes) = di.whole_wave_cost(
+                MAX_FLUSH_BATCH_BYTES - wave_bytes,
+                MAX_FLUSH_BATCH_CHUNKS - wave_chunks,
+            ) {
                 if let Some(di) = st.remove_dirty_inode(k) {
                     // Net `dirty_ino_refs` change is 0: inode leaves `st.dirty` and enters `st.inflight`.
                     let is_ino_barrier = di.blocks_concurrent_multi_wave()
@@ -6020,17 +6325,21 @@ impl DataEngine {
                 // prefix of chunks in ascending `chunk_index` order.
                 let mut part_chunks: BTreeMap<u64, DirtyChunk> = BTreeMap::new();
                 let mut part_max_end = 0u64;
-                let (di_empty, taken_count, part_full_count, meta_fields) = {
+                let (di_empty, taken_count, part_full_chunks, meta_fields) = {
                     let di = st.dirty.get_mut(&k).expect("checked contains_key");
                     let mut removed_from_di = 0usize;
-                    let mut p_full = 0usize;
-                    while let Some((cidx, dc)) = di.chunks.pop_first() {
+                    let mut p_full = BTreeSet::new();
+                    while let Some(entry) = di.chunks.first_entry() {
+                        let c_bytes = entry.get().wave_cost();
+                        if c_bytes > MAX_FLUSH_BATCH_BYTES - wave_bytes {
+                            break;
+                        }
+                        let (cidx, dc) = entry.remove_entry();
                         removed_from_di += 1;
                         if dc.is_full_chunk() {
-                            di.full_chunk_count = di.full_chunk_count.saturating_sub(1);
-                            p_full += 1;
+                            di.full_chunks.remove(&cidx);
+                            p_full.insert(cidx);
                         }
-                        let c_bytes = dc.ram_bytes() + dc.disk_bytes();
                         let c_end = cidx
                             .saturating_mul(CHUNK as u64)
                             .saturating_add(dc.max_end() as u64);
@@ -6068,7 +6377,7 @@ impl DataEngine {
                 if di_empty {
                     if let Some(mut di) = st.remove_dirty_inode(k) {
                         di.chunks = part_chunks;
-                        di.full_chunk_count = part_full_count;
+                        di.full_chunks = part_full_chunks;
                         let is_ino_barrier = di.blocks_concurrent_multi_wave()
                             || di.truncated_to.is_some()
                             || di.chunks.values().any(|dc| !dc.is_full_chunk());
@@ -6097,7 +6406,7 @@ impl DataEngine {
                         mtime_ns,
                         last_touched,
                         mount_id,
-                        full_chunk_count: part_full_count,
+                        full_chunks: part_full_chunks,
                         touch_seq: 0,
                     };
                     // Inode remains in `st.dirty` AND now enters `st.inflight` -> +1 ref.
@@ -6113,8 +6422,8 @@ impl DataEngine {
         // - > 128 MiB burst -> 8 MiB packs (`<= self.pack_limit`)
         let (adaptive_pack_limit, stream_skip_disk_cas) = if taken.len() == 1 {
             let (&ino, di) = taken.iter().next().expect("taken len 1");
-            let wave_full = di.chunks.values().filter(|dc| dc.is_full_chunk()).count();
-            let rem_dirty_full = st.dirty.get(&ino).map_or(0, |rem| rem.full_chunk_count);
+            let wave_full = di.full_chunks.len();
+            let rem_dirty_full = st.dirty.get(&ino).map_or(0, |rem| rem.full_chunks.len());
             let inflight_chunks = st.inflight_inos.get(&ino).map_or(0, |s| s.chunks.len());
             let total_stream_full = wave_full
                 .saturating_add(rem_dirty_full)
@@ -6146,7 +6455,6 @@ impl DataEngine {
         st: &mut WriteState,
         k: u64,
         candidate_full_keys: &[u64],
-        max_bytes: u64,
         dirty_ino_count: &AtomicU64,
         active_inodes: &ActiveInodeShards,
     ) -> (DirtyInode, u64, usize) {
@@ -6161,17 +6469,14 @@ impl DataEngine {
                     continue;
                 };
                 removed_from_di += 1;
-                di.full_chunk_count = di.full_chunk_count.saturating_sub(1);
-                let c_bytes = dc.ram_bytes() + dc.disk_bytes();
+                di.full_chunks.remove(&cidx);
+                let c_bytes = dc.wave_cost();
                 let c_end = cidx
                     .saturating_mul(CHUNK as u64)
                     .saturating_add(dc.max_end() as u64);
                 part_max_end = part_max_end.max(c_end);
                 part_chunks.insert(cidx, dc);
                 taken_bytes += c_bytes;
-                if taken_bytes >= max_bytes || removed_from_di >= MAX_FLUSH_BATCH_CHUNKS {
-                    break;
-                }
             }
             // R1-P0-2: Pure full-chunk waves NEVER need `truncated_to = Some(0)` (every full
             // chunk overwrites `0..CHUNK` with zero RMW, and carrying `truncated_to = Some(0)`
@@ -6202,12 +6507,12 @@ impl DataEngine {
             if di.truncated_to == Some(0) {
                 di.truncated_to = None;
             }
-            di.recompute_full_chunk_count();
+            di.rebuild_full_chunks();
             di
         } else {
             st.sync_dirty_full_flag(k);
             let (max_size, mtime_mode, mtime_ns, last_touched, mount_id) = meta_fields;
-            let part_full_count = part_chunks.len();
+            let full_chunks = part_chunks.keys().copied().collect();
             // Inode remains in `st.dirty` AND now enters `st.inflight` -> +1 ref.
             st.mark_dirty_ref(k, dirty_ino_count, active_inodes);
             DirtyInode {
@@ -6220,7 +6525,7 @@ impl DataEngine {
                 mtime_ns,
                 last_touched,
                 mount_id,
-                full_chunk_count: part_full_count,
+                full_chunks,
                 touch_seq: 0,
             }
         };
@@ -6270,6 +6575,8 @@ impl DataEngine {
         let mut ram_taken = 0u64;
         let mut spilling_taken = 0u64;
         let mut disk_taken = 0u64;
+        let mut materialized_bound = 0u64;
+        let mut needs_rmw_scratch = false;
         let mut discard_epochs = HashMap::with_capacity(taken.len());
         let mut truncate_epochs = HashMap::with_capacity(taken.len());
         for (&ino, di) in &mut taken {
@@ -6287,11 +6594,16 @@ impl DataEngine {
                 spilling_taken += dc.freeze_in_place();
                 ram_taken += dc.ram_bytes();
                 disk_taken += dc.disk_bytes();
+                materialized_bound += dc.materialized_bound();
+                needs_rmw_scratch |= dc.base_truncated_at != Some(0) && !dc.is_full_chunk();
             }
         }
         st.ram_dirty_bytes = st.ram_dirty_bytes.saturating_sub(ram_taken);
         st.spilling_ram_bytes = st.spilling_ram_bytes.saturating_sub(spilling_taken);
         st.staged_disk_bytes = st.staged_disk_bytes.saturating_sub(disk_taken);
+        let bytes_accounted = ram_taken.saturating_add(disk_taken);
+        self.metrics.flush_claimed_batches.fetch_add(1, Ordering::Relaxed);
+        self.metrics.flush_claimed_bytes.fetch_add(bytes_accounted, Ordering::Relaxed);
         self.metrics
             .dirty_bytes
             .store(st.total_dirty_bytes(), Ordering::Relaxed);
@@ -6308,7 +6620,10 @@ impl DataEngine {
             truncate_epochs,
             barrier_inos,
             saw_concurrent_waves: AtomicBool::new(split_any_inode),
-            bytes_accounted: ram_taken.saturating_add(disk_taken),
+            bytes_accounted,
+            claim_metrics: Arc::clone(&self.metrics),
+            materialized_bound,
+            needs_rmw_scratch,
             adaptive_pack_limit,
             skip_write_disk_cache: force_skip_write_disk_cache || stream_skip_disk_cas,
         });
@@ -6362,7 +6677,7 @@ impl DataEngine {
             let is_large_stream = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.dirty.get(&target_ino).is_some_and(|di| {
-                    !di.blocks_concurrent_multi_wave() && di.full_chunk_count > 16
+                    !di.blocks_concurrent_multi_wave() && di.full_chunks.len() > 16
                 })
             };
             if is_large_stream {
@@ -6377,10 +6692,11 @@ impl DataEngine {
         };
         if target_ino != 0 && self.writeback_errors_count.load(Ordering::Acquire) > 0 {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let sticky = st.take_writeback_error(target_ino, &self.writeback_errors_count);
-            drop(st);
-            if res.is_ok() {
-                if let Some(err) = sticky {
+            // A coalesced wave can both report an error and record it for
+            // this inode. Consume that duplicate, but never swallow a
+            // distinct failure just because this flush also failed.
+            if res.is_ok() || st.writeback_errors.get(&target_ino) == res.as_ref().err() {
+                if let Some(err) = st.take_writeback_error(target_ino, &self.writeback_errors_count) {
                     return Err(err);
                 }
             }
@@ -6949,7 +7265,7 @@ impl DataEngine {
             Err(err) => {
                 let empty_resolved = HashSet::new();
                 let empty_perm = HashMap::new();
-                let _ = self
+                let (target_restore_err, _, _, _) = self
                     .restore_uncommitted_batch(&batch, &empty_resolved, &empty_perm, target_ino)
                     .await;
                 guard.disarm();
@@ -6958,6 +7274,15 @@ impl DataEngine {
                     let _ = tokio::task::spawn_blocking(move || drop(batch)).await;
                 } else {
                     drop(batch);
+                }
+                // Recovery hands a target inode's EIO directly to us
+                // instead of stashing it. A retryable transport error
+                // must not mask the loss of an uncommitted spill.
+                if let Some(restore_err) = target_restore_err {
+                    return Err(Error::new(
+                        restore_err.code,
+                        format!("{} (original flush error: {err})", restore_err.message),
+                    ));
                 }
                 Err(err)
             }
@@ -7151,6 +7476,7 @@ impl DataEngine {
         let (dropped_files, target_perm_err, first_perm_err, any_dirty, idle) = loop {
             let mut dropped_files: Vec<Arc<SpillFile>> = Vec::new();
             let mut spill_reload_errors: HashMap<u64, Error> = HashMap::new();
+            let mut seen_paths = HashSet::new();
             let step: std::result::Result<(Option<Error>, Option<Error>, bool, bool), Vec<Arc<SpillFile>>> = {
                 let mut st_guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let st = &mut *st_guard;
@@ -7159,7 +7485,6 @@ impl DataEngine {
                 // `Spilling -> Spilled` transition or new spilled write can never race
                 // between preload and merge.
                 let mut need_files: Vec<Arc<SpillFile>> = Vec::new();
-                let mut seen_paths: HashSet<PathBuf> = HashSet::new();
                 for (&ino, old_di) in &batch.inodes {
                     if permanent_errors.contains_key(&ino) {
                         continue;
@@ -7175,18 +7500,12 @@ impl DataEngine {
                                 continue;
                             }
                             if let Some(newer_dc) = newer_di.chunks.get(&cidx) {
-                                if let Some(f) = old_dc.spill_file() {
-                                    if !preloaded.contains_key(&f.path)
+                                for f in [old_dc.spill_file(), newer_dc.spill_file()]
+                                    .into_iter().flatten()
+                                {
+                                    if seen_paths.insert(f.path.clone())
+                                        && !preloaded.contains_key(&f.path)
                                         && !failed_paths.contains_key(&f.path)
-                                        && seen_paths.insert(f.path.clone())
-                                    {
-                                        need_files.push(f);
-                                    }
-                                }
-                                if let Some(f) = newer_dc.spill_file() {
-                                    if !preloaded.contains_key(&f.path)
-                                        && !failed_paths.contains_key(&f.path)
-                                        && seen_paths.insert(f.path.clone())
                                     {
                                         need_files.push(f);
                                     }
@@ -7318,6 +7637,12 @@ impl DataEngine {
                                         if let (Some(mut old_spans), Some(new_spans)) =
                                             (old_spans_opt, new_spans_opt)
                                         {
+                                            if old_dc.pages.is_some() || newer_dc.pages.is_some() {
+                                                newer_dc.merge_older_pages(
+                                                    old_dc.page_delta(),
+                                                    newer_dc.base_truncated_at.unwrap_or(CHUNK),
+                                                );
+                                            }
                                             if let Some(lim) = newer_dc.base_truncated_at {
                                                 old_spans.truncate(lim);
                                             }
@@ -7342,11 +7667,9 @@ impl DataEngine {
                                             };
                                             let now_full = newer_dc.is_full_chunk();
                                             if now_full && !was_full {
-                                                newer_di.full_chunk_count =
-                                                    newer_di.full_chunk_count.saturating_add(1);
+                                                newer_di.full_chunks.insert(cidx);
                                             } else if !now_full && was_full {
-                                                newer_di.full_chunk_count =
-                                                    newer_di.full_chunk_count.saturating_sub(1);
+                                                newer_di.full_chunks.remove(&cidx);
                                             }
                                             if !newer_dc.in_spill_queue {
                                                 newer_dc.in_spill_queue = true;
@@ -7387,8 +7710,7 @@ impl DataEngine {
                                     } else {
                                         let mut restored_dc = old_dc.clone();
                                         if restored_dc.is_full_chunk() {
-                                            newer_di.full_chunk_count =
-                                                newer_di.full_chunk_count.saturating_add(1);
+                                            newer_di.full_chunks.insert(cidx);
                                         }
                                         if matches!(
                                             restored_dc.storage,
@@ -7476,6 +7798,10 @@ impl DataEngine {
                     break (dropped_files, t_err, f_err, any_dirty, idle);
                 }
                 Err(missing_files) => {
+                    // Concurrent rewrites can replace a staged path between
+                    // passes. Drop stale copies outside the state lock.
+                    preloaded.retain(|path, _| seen_paths.contains(path));
+                    failed_paths.retain(|path, _| seen_paths.contains(path));
                     for f in missing_files {
                         let key_path = f.path.clone();
                         match load_spill_file_async(f).await {
@@ -7527,19 +7853,79 @@ impl DataEngine {
         invalidated
     }
 
+    /// All wave producers pass through this single FIFO. The detached flush
+    /// task holds no state lock while waiting and never needs a second charge
+    /// from this budget. In particular, a writer awaiting space can continue
+    /// to hold a foreground data permit without blocking writeback.
+    async fn reserve_materialization(&self, bytes: u64) -> Result<MaterializationGuard<'_>> {
+        if bytes > MAX_FLUSH_BATCH_BYTES + CHUNK as u64 {
+            return Err(Error::new(libc::EIO, "flush exceeded materialization bound"));
+        }
+        let permit = match self.flush_materialization.try_acquire_many(bytes as u32) {
+            Ok(permit) => permit,
+            Err(_) => {
+                self.metrics
+                    .flush_materialization_waits_total
+                    .fetch_add(1, Ordering::Relaxed);
+                self.flush_materialization
+                    .acquire_many(bytes as u32)
+                    .await
+                    .map_err(|_| Error::new(libc::EIO, "flush budget closed"))?
+            }
+        };
+        let used = self
+            .metrics
+            .flush_materialization_bytes
+            .fetch_add(bytes, Ordering::AcqRel)
+            + bytes;
+        self.metrics
+            .flush_materialization_peak_bytes
+            .fetch_max(used, Ordering::Relaxed);
+        Ok(MaterializationGuard {
+            _permit: permit,
+            metrics: &self.metrics,
+            bytes,
+        })
+    }
+
+    /// Both write paths warm RAM. Apply the opt-out only to clean disk
+    /// candidates left after the existing stream, spill and wave limits.
+    fn admit_write_disk_cas(&self, unique: &HashMap<String, Arc<Vec<u8>>>) -> bool {
+        if self.metrics.staged_bytes.load(Ordering::Relaxed) > 0
+            || unique.len() >= CAS_WRITE_ADMIT_MAX_CHUNKS
+            || unique.values().map(|b| b.len() as u64).sum::<u64>() >= CAS_WRITE_ADMIT_MAX_WAVE_BYTES
+        {
+            return false;
+        }
+        if self.cfg.disk_cache_on_write {
+            return true;
+        }
+        if self.cfg.disk_cache_bytes > 0 {
+            // Count avoided admission attempts, not physical files. Some
+            // digests could already be present on disk.
+            self.metrics
+                .cas_skipped_write_policy_total
+                .fetch_add(unique.len() as u64, Ordering::Relaxed);
+        }
+        false
+    }
+
     async fn execute_flush_batch(
         &self,
         batch: &FlushingBatch,
         is_barrier: bool,
     ) -> Result<FlushBatchResult> {
+        let scratch = if batch.needs_rmw_scratch { CHUNK as u64 } else { 0 };
+        let _payload = self.reserve_materialization(batch.materialized_bound + scratch).await?;
         self.metrics
             .flush_cycles_total
             .fetch_add(1, Ordering::Relaxed);
 
-        struct PendingChunk {
+        struct PendingChunk<'a> {
             ino: u64,
             chunk_index: u64,
             spans: Arc<FrozenSpans>,
+            pages: Option<&'a PageDelta>,
             full_chunk: bool,
             base_truncated_at: Option<usize>,
             inode_max_size: u64,
@@ -7561,7 +7947,7 @@ impl DataEngine {
         // Step 1: Collect sorted (ino, chunk_index) entries (single-lock discard+truncate filter,
         // P0-05) and batch-load any NVMe-spilled spans on bounded persistent Tokio blocking tasks.
         let invalidated_step1 = self.invalidated_inodes_in_batch(batch);
-        let mut pending: Vec<PendingChunk> = Vec::new();
+        let mut pending: Vec<PendingChunk<'_>> = Vec::new();
         let mut fallback_mount_id = 0u64;
         let mut spilled_files: Vec<Arc<SpillFile>> = Vec::new();
         let mut seen_spill_paths: HashSet<PathBuf> = HashSet::new();
@@ -7621,16 +8007,8 @@ impl DataEngine {
                     },
                 ));
             }
-            let mut map = HashMap::with_capacity(total_spills);
-            for h in handles {
-                let part = h
-                    .await
-                    .map_err(|e| Error::new(libc::EIO, format!("batch spill reload join: {e}")))??;
-                for (p, spans) in part {
-                    map.insert(p, spans);
-                }
-            }
-            map
+            join_flush_shards(handles, HashMap::with_capacity(total_spills), "batch spill reload")
+                .await?
         };
 
         for (ino, di) in live_inodes {
@@ -7640,9 +8018,19 @@ impl DataEngine {
                     ChunkStorage::Frozen(arc) => Arc::clone(arc),
                     ChunkStorage::Spilling { spans, .. } => Arc::clone(spans),
                     ChunkStorage::Ram(s) => Arc::new(FrozenSpans::from_dirty(s.clone())),
-                    ChunkStorage::Spilled { file, .. } => loaded_spills
-                        .remove(&file.path)
-                        .ok_or_else(|| Error::new(libc::EIO, "missing preloaded spill file"))?,
+                    ChunkStorage::Spilled { file, spans_meta, .. } => {
+                        let spans = loaded_spills
+                            .remove(&file.path)
+                            .ok_or_else(|| Error::new(libc::EIO, "missing preloaded spill file"))?;
+                        // Never expand a sparse span beyond what the frozen
+                        // metadata charged, even after a damaged spill read.
+                        if !spans.spans.iter().map(|(&off, data)| (off, data.len()))
+                            .eq(spans_meta.iter().copied())
+                        {
+                            return Err(Error::new(libc::EIO, "stage spill span mismatch"));
+                        }
+                        spans
+                    }
                 };
                 if spans.is_empty() {
                     resolved_chunks.insert((ino, cidx));
@@ -7651,6 +8039,7 @@ impl DataEngine {
                 pending.push(PendingChunk {
                     ino,
                     chunk_index: cidx,
+                    pages: dc.pages.as_deref(),
                     full_chunk: spans.is_full_chunk(),
                     base_truncated_at: dc.base_truncated_at,
                     spans,
@@ -7686,6 +8075,9 @@ impl DataEngine {
         let mut skip_pending_indices: HashSet<usize> = HashSet::new();
         if !rmw_plan_reqs.is_empty() {
             let plans = self.meta.get_read_plan_batch(rmw_plan_reqs, true).await?;
+            if plans.len() != rmw_indices.len() || plans.iter().any(|p| p.read_size > CHUNK) {
+                return Err(Error::new(libc::EIO, "invalid RMW plan size"));
+            }
             let mut needed_locs: Vec<DirectObjectLoc> = Vec::new();
             for plan in &plans {
                 if plan.errno == 0 {
@@ -7745,6 +8137,8 @@ impl DataEngine {
         // Finalize chunk byte buffers ZERO-COPY wherever the frozen span already represents
         // the complete chunk payload (100% of full 1 MiB chunks AND 100% of fresh small files).
         struct FinalChunk {
+            written_pages: Option<[u64; 4]>,
+            punched_pages: Option<[u64; 4]>,
             ino: u64,
             chunk_index: u64,
             inode_max_size: u64,
@@ -7791,17 +8185,21 @@ impl DataEngine {
                         Arc::new(buf)
                     }
                 } else {
-                    let final_len = base.len().max(p.spans.max_end());
-                    let mut buf = vec![0u8; final_len];
-                    buf[..base.len()].copy_from_slice(&base);
-                    for (&s, data) in &p.spans.spans {
-                        buf[s..s + data.len()].copy_from_slice(data);
-                    }
-                    Arc::new(buf)
+                    p.spans.overlay_owned_base(base)
                 }
+            };
+            let (written_pages, punched_pages) = match p.pages {
+                Some(delta) => {
+                    let mut pages = *delta;
+                    pages.truncate(bytes_arc.len());
+                    (Some(pages.written), (pages.punched != [0; 4]).then_some(pages.punched))
+                }
+                None => (p.spans.written_pages(bytes_arc.len()), None),
             };
             finalized_arc.push((
                 FinalChunk {
+                    written_pages,
+                    punched_pages,
                     ino: p.ino,
                     chunk_index: p.chunk_index,
                     inode_max_size: p.inode_max_size,
@@ -7950,12 +8348,7 @@ impl DataEngine {
         // Retain `retained_payloads` (`Arc<Vec<u8>>`) until `commit_batch` (+ ESTALE/ENOENT
         // recovery) completes so Tier-1 RAM LRU eviction when `skip_disk_cas = true` can NEVER
         // drop bytes needed for ESTALE re-upload or `pending_enoent` stashing!
-        let wave_unique_bytes: u64 = unique_payloads.values().map(|b| b.len() as u64).sum();
-        let skip_disk_cas = batch.skip_write_disk_cache
-            || self.metrics.staged_bytes.load(Ordering::Relaxed) > 0
-            || wave_unique_bytes >= CAS_WRITE_ADMIT_MAX_WAVE_BYTES
-            || unique_payloads.len() >= CAS_WRITE_ADMIT_MAX_CHUNKS;
-        if skip_disk_cas {
+        if batch.skip_write_disk_cache || !self.admit_write_disk_cas(&unique_payloads) {
             self.cache.put_ram_batch(
                 unique_payloads
                     .iter()
@@ -7982,6 +8375,8 @@ impl DataEngine {
             };
             raw_writes.push(TaggedWrite {
                 write: DirectWriteCommit {
+                    written_pages: fc.written_pages,
+                    punched_pages: fc.punched_pages,
                     ino: fc.ino,
                     chunk_index: fc.chunk_index,
                     chunk_len: chunk_len as u32,
@@ -8845,10 +9240,10 @@ impl DataEngine {
                     let mut stashed_any_live = false;
                     let max_pending_cap = self.max_pending_enoent_bytes.load(Ordering::Acquire);
                     loop {
+                        let mut seen_paths = HashSet::new();
                         let missing_files: Vec<Arc<SpillFile>> = {
                             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                             let mut need_files: Vec<Arc<SpillFile>> = Vec::new();
-                            let mut seen_paths: HashSet<PathBuf> = HashSet::new();
                             for (tw, _) in &prepared {
                                 if let Some(dc) = st
                                     .dirty
@@ -8856,9 +9251,9 @@ impl DataEngine {
                                     .and_then(|di| di.chunks.get(&tw.write.chunk_index))
                                 {
                                     if let Some(f) = dc.spill_file() {
-                                        if !preloaded_spills.contains_key(&f.path)
+                                        if seen_paths.insert(f.path.clone())
+                                            && !preloaded_spills.contains_key(&f.path)
                                             && !failed_spill_paths.contains_key(&f.path)
-                                            && seen_paths.insert(f.path.clone())
                                         {
                                             need_files.push(f);
                                         }
@@ -8945,6 +9340,12 @@ impl DataEngine {
                                                         }
                                                     }
                                                 }
+                                                if !was_full {
+                                                    dc.merge_older_pages(
+                                                        PageDelta::from_commit(&w),
+                                                        dc.base_truncated_at.unwrap_or(bytes.len()),
+                                                    );
+                                                }
                                                 if let ChunkStorage::Ram(ref mut newer_spans) =
                                                     dc.storage
                                                 {
@@ -8971,11 +9372,9 @@ impl DataEngine {
                                                 }
                                                 let now_full = dc.is_full_chunk();
                                                 if now_full && !was_full {
-                                                    di.full_chunk_count =
-                                                        di.full_chunk_count.saturating_add(1);
+                                                    di.full_chunks.insert(cidx);
                                                 } else if !now_full && was_full {
-                                                    di.full_chunk_count =
-                                                        di.full_chunk_count.saturating_sub(1);
+                                                    di.full_chunks.remove(&cidx);
                                                 }
                                                 if !dc.in_spill_queue
                                                     && matches!(dc.storage, ChunkStorage::Ram(_))
@@ -9055,6 +9454,8 @@ impl DataEngine {
                         if missing_files.is_empty() {
                             break;
                         }
+                        preloaded_spills.retain(|path, _| seen_paths.contains(path));
+                        failed_spill_paths.retain(|path, _| seen_paths.contains(path));
                         for f in missing_files {
                             let key_path = f.path.clone();
                             match load_spill_file_async(f).await {
@@ -9153,8 +9554,8 @@ impl DataEngine {
     ///    blobs and hashes packs in parallel.
     /// 5. Acquires an `UploadLease` (`meta.acquire_upload_lease`) and uploads packs via
     ///    `bos.put_packs_batch` (releasing the lease automatically if BOS upload fails).
-    /// 6. Warms Tier-1 RAM + best-effort non-blocking Tier-3 NVMe CAS
-    ///    (`put_ram_and_try_spawn_disk`) and marks uploaded digests known durable.
+    /// 6. Warms Tier-1 RAM and optionally Tier-3 NVMe CAS. The caller
+    ///    confirms durability only after committing the uploaded packs.
     /// 7. Returns [`UploadedDirectChunks`]; caller submits `commit_batch` with `lease_id`
     ///    or calls `meta.release_upload_lease` on error.
     pub async fn upload_chunks_direct(
@@ -9292,11 +9693,7 @@ impl DataEngine {
         //    Do NOT call `mark_known_durable(to_upload)` before the metadata server
         //    commits these packs: callers must call `confirm_direct_upload_durable`
         //    (or `cache.mark_known_durable`) only AFTER their commit/publish succeeds.
-        let wave_unique_bytes: u64 = unique_payloads.values().map(|b| b.len() as u64).sum();
-        let skip_disk_cas = self.metrics.staged_bytes.load(Ordering::Relaxed) > 0
-            || wave_unique_bytes >= CAS_WRITE_ADMIT_MAX_WAVE_BYTES
-            || unique_payloads.len() >= CAS_WRITE_ADMIT_MAX_CHUNKS;
-        if skip_disk_cas {
+        if !self.admit_write_disk_cas(&unique_payloads) {
             self.cache.put_ram_batch(unique_payloads.drain());
         } else {
             for (d, b) in unique_payloads.drain() {
@@ -10188,6 +10585,7 @@ impl DataEngine {
                                 storage: ChunkStorage::Frozen(Arc::new(
                                     FrozenSpans::from_single_zero(Arc::clone(&item.bytes)),
                                 )),
+                                pages: Some(Box::new(PageDelta::from_commit(&item.write))),
                                 base_truncated_at: Some(0),
                                 in_spill_queue: false,
                             },
@@ -10602,6 +11000,32 @@ fn apply_legacy_packed_overlay_at(
     Ok(())
 }
 
+/// Dropping a JoinHandle won't stop a blocking worker. Drain *all* shards
+/// before releasing their wave's budget, preserving the first error and
+/// the input order of successful hashes and pack assemblies.
+async fn join_flush_shards<T, C: Extend<T>>(
+    handles: Vec<tokio::task::JoinHandle<Result<Vec<T>>>>,
+    mut out: C,
+    stage: &str,
+) -> Result<C> {
+    let mut first_err = None;
+    for handle in handles {
+        let result = handle.await.unwrap_or_else(|e| {
+            Err(Error::new(libc::EIO, format!("{stage} join: {e}")))
+        });
+        if first_err.is_none() {
+            match result {
+                Ok(part) => out.extend(part),
+                Err(err) => first_err = Some(err),
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(out),
+    }
+}
+
 /// Two-pass exact-capacity pack planning + fused L1-striped streaming SHA-256 pack assembly
 /// backed by [`PackBufPool`]. Eliminates:
 /// 1. `Vec::new()` doubling reallocs (~7 MiB/pack extra memcpy on 8 MiB packs),
@@ -10731,20 +11155,13 @@ async fn assemble_and_hash_packs_fused(
             }
             let pool = buf_pool.clone();
             handles.push(tokio::task::spawn_blocking(move || {
-                shard
+                Ok(shard
                     .into_iter()
                     .map(|p| run_one(p, pool.clone()))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>())
             }));
         }
-        let mut flat = Vec::with_capacity(pack_count);
-        for h in handles {
-            let mut part = h
-                .await
-                .map_err(|e| Error::new(libc::EIO, format!("pack assembly join: {e}")))?;
-            flat.append(&mut part);
-        }
-        flat
+        join_flush_shards(handles, Vec::with_capacity(pack_count), "pack assembly").await?
     };
 
     let mut put_objects = Vec::with_capacity(results.len());
@@ -10799,20 +11216,13 @@ async fn parallel_sha256(buffers: Vec<Arc<Vec<u8>>>) -> Result<Vec<String>> {
             break;
         }
         handles.push(tokio::task::spawn_blocking(move || {
-            shard
+            Ok(shard
                 .iter()
                 .map(|b| sha256_hex(b))
-                .collect::<Vec<String>>()
+                .collect::<Vec<String>>())
         }));
     }
-    let mut flat = Vec::with_capacity(total_len);
-    for h in handles {
-        let mut part = h
-            .await
-            .map_err(|e| Error::new(libc::EIO, format!("parallel sha256 join: {e}")))?;
-        flat.append(&mut part);
-    }
-    Ok(flat)
+    join_flush_shards(handles, Vec::with_capacity(total_len), "parallel sha256").await
 }
 
 fn write_spill_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -10833,6 +11243,66 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn punch_masks_keep_partial_holes_and_full_overwrite_resets_old_provenance() {
+        let mut chunk = DirtyChunk::new_ram();
+        chunk.mark_pages(123, 77, DirectMtimeMode::Punch);
+        assert_eq!(chunk.page_delta(), PageDelta::default());
+        chunk.mark_pages(4096 * 64 - 1, 4098, DirectMtimeMode::Punch);
+        assert_eq!(chunk.page_delta().punched, [0, 1, 0, 0]);
+        chunk.mark_pages(CHUNK - 4096, 1, DirectMtimeMode::PunchTail);
+        assert_eq!(chunk.page_delta().punched, [0, 1, 0, 1 << 63]);
+        chunk.mark_pages(0, CHUNK, DirectMtimeMode::Now);
+        assert!(chunk.pages.is_none());
+        assert_eq!(
+            PageDelta::validate_write(b"x", DirectMtimeMode::Punch).unwrap_err().code,
+            libc::EINVAL
+        );
+    }
+
+    #[test]
+    fn write_page_mask_excludes_rmw_padding_and_tracks_explicit_zeroes() {
+        let mut dirty = DirtySpans::default();
+        dirty.insert(4096 * 64 - 1, &[0, 0]);
+        dirty.insert(CHUNK - 1, &[0]);
+        let frozen = FrozenSpans::from_dirty(dirty);
+        assert_eq!(frozen.written_pages(CHUNK), Some([1 << 63, 1, 0, 1 << 63]));
+        let contiguous = FrozenSpans::from_single_zero(Arc::new(vec![0; 4097]));
+        assert_eq!(contiguous.written_pages(4097), None);
+        assert_eq!(contiguous.written_pages(CHUNK), Some([3, 0, 0, 0]));
+    }
+
+    #[test]
+    fn rmw_reuses_only_an_exact_owned_base_and_preserves_bytes() {
+        let mut dirty = DirtySpans::default();
+        dirty.insert(0, &[0x11; 4096]);
+        dirty.insert(CHUNK - 4096, &[0x22; 4096]);
+        let spans = FrozenSpans::from_dirty(dirty);
+        let mut expected = vec![0x33; CHUNK];
+        expected[..4096].fill(0x11);
+        expected[CHUNK - 4096..].fill(0x22);
+
+        for capacity in [CHUNK, CHUNK + 4096] {
+            let mut base = Vec::with_capacity(capacity);
+            base.resize(CHUNK, 0x33);
+            let ptr = base.as_ptr();
+            let output = spans.overlay_owned_base(base);
+            assert_eq!(output.as_ptr() == ptr, capacity == CHUNK);
+            assert_eq!(output.capacity(), CHUNK);
+            assert_eq!(output.as_slice(), expected.as_slice());
+            assert_eq!(sha256_hex(output.as_slice()), sha256_hex(&expected));
+        }
+
+        // Capacity alone still fits. The truncated middle must be zero.
+        let mut truncated = vec![0x33; CHUNK];
+        truncated.truncate(8192);
+        let ptr = truncated.as_ptr();
+        let output = spans.overlay_owned_base(truncated);
+        assert_ne!(output.as_ptr(), ptr);
+        expected[8192..CHUNK - 4096].fill(0);
+        assert_eq!(output.as_slice(), expected.as_slice());
+    }
 
     async fn read_http_req(
         stream: &mut tokio::net::TcpStream,
@@ -10886,6 +11356,14 @@ mod tests {
     }
 
     fn build_test_engine(meta_url: String, workdir: &Path) -> (Arc<DataEngine>, Arc<MetaClient>) {
+        build_test_engine_with_write_cas(meta_url, workdir, None)
+    }
+
+    fn build_test_engine_with_write_cas(
+        meta_url: String,
+        workdir: &Path,
+        write_cas: Option<bool>,
+    ) -> (Arc<DataEngine>, Arc<MetaClient>) {
         let cache_dir = workdir.join("cache");
         let bos_dir = workdir.join("bos");
         std::fs::create_dir_all(&cache_dir).unwrap();
@@ -10896,6 +11374,9 @@ mod tests {
             "tok".to_owned(),
             cache_dir.to_string_lossy().to_string(),
         );
+        if let Some(enabled) = write_cas {
+            cfg.disk_cache_on_write = enabled;
+        }
         cfg.normalize_embedded().unwrap();
         let cfg = Arc::new(cfg);
         let metrics = Arc::new(Metrics::default());
@@ -10923,6 +11404,60 @@ mod tests {
         )
         .unwrap();
         (eng, meta)
+    }
+
+    #[tokio::test]
+    async fn write_cas_opt_out_preserves_ram_upload_and_read_fill() {
+        let (url, server, task) = spawn_wave2_mock_server().await;
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-write-cas-{}-{}",
+            std::process::id(),
+            STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        for enabled in [false, true] {
+            let ino = 221 + u64::from(enabled);
+            let (eng, meta) = build_test_engine_with_write_cas(
+                url.clone(),
+                &root.join(ino.to_string()),
+                Some(enabled),
+            );
+            let bytes = vec![ino as u8; 4096];
+            let direct = vec![0x36; 2048];
+            let digest = sha256_hex(&bytes);
+            let direct_digest = sha256_hex(&direct);
+            eng.write_async_with_fresh(ino, 0, &bytes, DirectMtimeMode::Now, 0, 1, true)
+                .await.unwrap();
+            eng.flush(ino, false).await.unwrap();
+            assert!(server.lock().unwrap().inodes.contains_key(&ino));
+            // Duplicate input contributes one direct-upload candidate.
+            let uploaded = eng.upload_chunks_direct(1, vec![direct.clone(), direct])
+                .await.unwrap();
+            assert_eq!(uploaded.chunk_digests, [direct_digest.clone(), direct_digest.clone()]);
+            assert_eq!(uploaded.packs.len(), 1);
+            meta.release_upload_lease(1, uploaded.lease_id.unwrap()).await.unwrap();
+            eng.cache.wait_pending_disk_writes().await;
+            for key in [&digest, &direct_digest] {
+                assert!(eng.cache.is_cached_in_ram(key));
+                assert_eq!(eng.cache.is_cached_on_disk(key), enabled);
+            }
+            assert!(!eng.cache.is_known_durable(&direct_digest));
+            let metrics = eng.metrics.render_prometheus();
+            assert!(metrics.contains(&format!("dtfs_clientd_disk_cache_on_write {}\n", u8::from(enabled))));
+            assert!(metrics.contains(&format!(
+                "dtfs_clientd_cas_skipped_write_policy_total {}\n",
+                if enabled { 0 } else { 2 }
+            )));
+            eng.cache.clear_ram_only();
+            let got = eng.read_batch(&[ReadRequest { ino, offset: 0, size: bytes.len() }])
+                .await.pop().unwrap().unwrap();
+            assert_eq!(got, bytes);
+            eng.cache.wait_pending_disk_writes().await;
+            assert!(eng.cache.is_cached_on_disk(&digest));
+            assert_eq!(eng.cache.is_cached_on_disk(&direct_digest), enabled);
+            assert_eq!(eng.metrics.cas_skipped_saturated_total.load(Ordering::Relaxed), 0);
+        }
+        task.abort();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -11299,6 +11834,7 @@ mod tests {
         inodes: HashMap<u64, (u64, u64, BTreeMap<u64, (String, usize)>)>, // (size, gen, chunks)
         commit_calls: u64,
         committed_writes: Vec<(u64, u64, u32)>,
+        last_commit: Option<DirectWriteCommit>,
         read_plan_calls: u64,
         forced_commit_errno: HashMap<u64, i32>,
         forced_commit_errno_once: HashMap<u64, i32>,
@@ -11445,6 +11981,7 @@ mod tests {
                                             continue;
                                         }
                                         committed += 1;
+                                        st.last_commit = Some(w.clone());
                                         st.committed_writes.push((w.ino, w.chunk_index, w.chunk_len));
                                         let entry = st
                                             .inodes
@@ -11603,6 +12140,7 @@ mod tests {
         workdir: &Path,
         ram_write_bytes: u64,
         flush_dirty_bytes: u64,
+        configure: impl FnOnce(&mut Config),
     ) -> (Arc<DataEngine>, Arc<MetaClient>) {
         let cache_dir = workdir.join("cache");
         let bos_dir = workdir.join("bos");
@@ -11620,6 +12158,7 @@ mod tests {
         // Allow sub-64KiB/small custom limits in unit tests after normalization if requested.
         cfg.ram_write_bytes = ram_write_bytes;
         cfg.flush_dirty_bytes = flush_dirty_bytes;
+        configure(&mut cfg);
         let cfg = Arc::new(cfg);
         let metrics = Arc::new(Metrics::default());
         let cache = CacheManager::open(
@@ -11659,6 +12198,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_writers_recheck_dirty_cap_after_shared_preflight() {
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-admission-{}-{}",
+            std::process::id(),
+            STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (eng, _meta) = build_test_engine_with_limits(
+            "http://127.0.0.1:1".to_owned(),
+            &dir,
+            256 * 1024,
+            128 * 1024,
+            |cfg| {
+                cfg.max_dirty_bytes_total = 4096;
+                cfg.dirty_backpressure_timeout_ms = 40;
+            },
+        );
+        let page = &[0xA5; 4096];
+        let mode = DirectMtimeMode::Now;
+        let oversized = eng.write_async(11, 0, &[0; 4097], mode, 0, 1).await;
+        assert_eq!(oversized.unwrap_err().code, libc::EBUSY);
+        assert_eq!(eng.dirty_bytes(), 0);
+
+        // Freeze the exact interleaving: both writers pass admission before
+        // either can mutate. Only the locked check can reject the second.
+        let gate = &tokio::sync::Barrier::new(2);
+        let engine = &eng;
+        let contender = |ino| async move {
+            let space = engine
+                .wait_for_write_admission(4096, Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap();
+            gate.wait().await;
+            match engine.try_apply_write_locked(
+                ino, 0, page, mode, 0, 1, true, false, space, false, &mut HashMap::new(),
+            ) {
+                Ok((files, jobs, notify)) => {
+                    engine.finish_write_post_lock(ino, page.len(), files, jobs, notify);
+                    true
+                }
+                Err(TryWriteErr::DirtyCap) => false,
+                Err(_) => panic!("unexpected admission result"),
+            }
+        };
+        let (a, b) = tokio::join!(contender(11), contender(12));
+        assert_ne!(a, b);
+        let (winner, loser) = if a { (11, 12) } else { (12, 11) };
+        assert_eq!(eng.dirty_bytes(), 4096);
+        assert!(!eng.has_dirty_inode(loser));
+
+        // A claimed but stalled wave still occupies all capacity. No backend
+        // call is necessary. Dropping the claim restores the original bytes.
+        let claimed = eng.try_claim_wave_locked(WaveTarget::Single(winner), true, false, false, false);
+        assert!(matches!(&claimed, ClaimWave::Batch(_, _)));
+        assert_eq!(eng.dirty_bytes(), 0);
+        assert!(eng.try_write_sync(loser, 0, page, mode, 0, 1).is_none());
+        assert_eq!(eng.write(loser, 0, page, mode, 0, 1).unwrap_err().code, libc::EBUSY);
+        let blocked = eng.write_async(loser, 0, page, mode, 0, 1).await;
+        assert_eq!(blocked.unwrap_err().code, libc::EBUSY);
+        assert!(!eng.has_dirty_inode(loser));
+        drop(claimed);
+        assert_eq!(eng.dirty_bytes(), 4096);
+        eng.discard(winner);
+        assert_eq!(eng.write_async(loser, 0, page, mode, 0, 1).await.unwrap(), 4096);
+        assert!(!eng.state.lock().unwrap().exceeds_dirty_cap(0, u64::MAX));
+        eng.discard(loser);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn try_write_sync_happy_path_runtime_free_spilled_and_backpressure_fallback() {
         let (meta_url, _mock_state, srv) = spawn_wave2_mock_server().await;
         let workdir = std::env::temp_dir().join(format!(
@@ -11668,7 +12276,7 @@ mod tests {
         ));
         // 256 KiB RAM write budget so we can deterministically exercise soft spill & spill fallback.
         let (eng, _meta) =
-            build_test_engine_with_limits(meta_url, &workdir, 256 * 1024, 128 * 1024);
+            build_test_engine_with_limits(meta_url, &workdir, 256 * 1024, 128 * 1024, |_| {});
 
         // 1. Verify runtime-free synchronous execution on a plain OS thread (NO Tokio runtime!).
         let eng_thread = Arc::clone(&eng);
@@ -12712,6 +13320,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn punch_and_overwrite_commit_bytes_and_disjoint_page_changes_together() {
+        let (url, server, task) = spawn_wave2_mock_server().await;
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-punch-{}-{}", std::process::id(), STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (eng, _) = build_test_engine(url, &root);
+        let ino = 81_001;
+        let mut expected = vec![0x4d; 4 * OVERLAY_PAGE + 3];
+        eng.mark_fresh_inode(ino);
+        eng.write(ino, 0, &expected, DirectMtimeMode::Now, 0, 1).unwrap();
+        eng.write_async(ino, 1, &vec![0; 3 * OVERLAY_PAGE + 2], DirectMtimeMode::Punch, 10, 1)
+            .await.unwrap();
+        expected[1..3 * OVERLAY_PAGE + 3].fill(0);
+        let claimed = eng.try_claim_wave_locked(WaveTarget::Single(ino), true, false, false, false);
+        assert!(matches!(&claimed, ClaimWave::Batch(_, _)));
+        // An explicit zero in the punched page counts as a new allocation.
+        eng.write(ino, 8193, &[0], DirectMtimeMode::Now, 0, 1).unwrap();
+        let tail = 3 * OVERLAY_PAGE + 1;
+        expected[tail..].fill(0);
+        eng.write_async(ino, tail as u64, &expected[tail..], DirectMtimeMode::PunchTail, 11, 1)
+            .await.unwrap();
+        // Cancel the old frozen batch after both newer updates landed.
+        drop(claimed);
+        eng.flush(ino, true).await.unwrap();
+        let write = server.lock().unwrap().last_commit.clone().unwrap();
+        assert_eq!(server.lock().unwrap().committed_writes.len(), 1);
+        assert_eq!(write.digest, sha256_hex(&expected));
+        assert_eq!(write.mtime_mode, DirectMtimeMode::Set);
+        assert_eq!(write.mtime_ns, 11);
+        assert_eq!(write.written_pages, Some([0b01101, 0, 0, 0]));
+        assert_eq!(write.punched_pages, Some([0b10010, 0, 0, 0]));
+        assert!(write.validate().is_ok());
+        assert_eq!(eng.dirty_bytes(), 0);
+        task.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn pending_enoent_and_truncate_tail_do_not_allocate_synthetic_prefix_pages() {
+        let (url, server, task) = spawn_wave2_mock_server().await;
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-sparse-retry-{}-{}", std::process::id(), STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (eng, _) = build_test_engine(url, &root);
+        let ino = 81_002;
+        server.lock().unwrap().forced_commit_errno.insert(ino, libc::ENOENT);
+        eng.mark_fresh_inode(ino);
+        eng.write(ino, 12288, b"abc", DirectMtimeMode::Now, 0, 1).unwrap();
+        eng.flush(0, false).await.unwrap();
+        assert_eq!(eng.pending_enoent_bytes(), 12291);
+        server.lock().unwrap().forced_commit_errno.clear();
+        eng.write(ino, 12289, b"X", DirectMtimeMode::Now, 0, 1).unwrap();
+        eng.flush(ino, true).await.unwrap();
+        let write = server.lock().unwrap().last_commit.clone().unwrap();
+        let mut expected = vec![0; 12288];
+        expected.extend_from_slice(b"aXc");
+        assert_eq!(write.digest, sha256_hex(&expected));
+        assert_eq!(write.written_pages, Some([8, 0, 0, 0]));
+        assert_eq!(eng.pending_enoent_bytes(), 0);
+
+        // A clean retained prefix is just a materialization of the old base.
+        eng.truncate_tail_chunk(ino, 8193, &[0; 8193], 1).await.unwrap();
+        let clean = server.lock().unwrap().last_commit.clone().unwrap();
+        assert!(clean.exact_size);
+        assert_eq!(clean.written_pages, Some([0; 4]));
+        assert_eq!(clean.punched_pages, None);
+        // A dirty byte inside a later retained prefix must still be published.
+        eng.write(ino, 4096, b"y", DirectMtimeMode::Now, 0, 1).unwrap();
+        let mut prefix = vec![0; 4097];
+        prefix[4096] = b'y';
+        eng.truncate_tail_chunk(ino, 4097, &prefix, 1).await.unwrap();
+        let dirty = server.lock().unwrap().last_commit.clone().unwrap();
+        assert_eq!(dirty.digest, sha256_hex(&prefix));
+        assert_eq!(dirty.written_pages, Some([2, 0, 0, 0]));
+        assert_eq!(eng.dirty_bytes(), 0);
+        task.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn pending_enoent_enforces_hard_byte_cap_and_evicts_oldest_entries() {
         // 1. Verify default byte-cap formula clamping `[16 MiB, 128 MiB]`.
         assert_eq!(
@@ -12813,6 +13501,26 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[test]
+    fn spill_queue_compaction_bounds_repeated_keys_while_anchor_stays_dirty() {
+        let mut st = WriteState::new();
+        let mut di = DirtyInode::new(1, DirectMtimeMode::Now, 0);
+        let mut dc = DirtyChunk::new_ram();
+        if let ChunkStorage::Ram(ref mut spans) = dc.storage {
+            spans.insert(0, &[7]);
+        }
+        di.chunks.insert(0, dc);
+        st.insert_dirty_inode(1, di.clone());
+        for _ in 0..12_000 {
+            st.insert_dirty_inode(2, di.clone());
+            assert!(st.ram_spill_queue.len() <= 4096);
+            st.remove_dirty_inode(2);
+        }
+        st.insert_dirty_inode(2, di);
+        st.compact_ram_spill_queue();
+        assert_eq!(st.ram_spill_queue, [(1, 0), (2, 0)]);
     }
 
     #[tokio::test]
@@ -13218,6 +13926,196 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn flush_reports_spill_recovery_eio_and_original_plan_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-recovery-eio-{}-{}",
+            std::process::id(),
+            STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (eng, _meta) = build_test_engine(url, &dir);
+        let ino = 819;
+        eng.write_async(ino, 0, b"older", DirectMtimeMode::Now, 0, 1)
+            .await.unwrap();
+        let engine = Arc::clone(&eng);
+        let flush = tokio::spawn(async move { engine.flush(ino, true).await });
+        let mut sock = tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (path, _, _) = read_http_req(&mut sock).await.unwrap();
+            assert_eq!(path, dtfs_proto_types::direct::DIRECT_READ_PLAN_BATCH_PATH);
+            sock
+        }).await.unwrap();
+
+        // The old partial is frozen awaiting its base. Stage a new
+        // overlapping partial and force its spill to fail deserialization.
+        eng.write_async(ino, 3, b"new", DirectMtimeMode::Now, 0, 1)
+            .await.unwrap();
+        let path = dir.join("corrupt-stage");
+        std::fs::write(&path, [0xff; 15]).unwrap();
+        {
+            let mut st = eng.state.lock().unwrap();
+            let dc = st.dirty.get_mut(&ino).unwrap().chunks.get_mut(&0).unwrap();
+            assert_eq!(dc.ram_bytes(), 3);
+            dc.storage = ChunkStorage::Spilled {
+                file: Arc::new(SpillFile::untracked(path)),
+                disk_bytes: 15,
+                spans_meta: vec![(3, 3)],
+            };
+            dc.in_spill_queue = false;
+            st.ram_dirty_bytes -= 3;
+            st.staged_disk_bytes += 15;
+        }
+        let body = serde_json::json!({
+            "error": {"code": libc::ETIMEDOUT, "message": "injected plan timeout"}
+        }).to_string();
+        write_http_json(&mut sock, "500 Internal Server Error", &body).await;
+        let err = tokio::time::timeout(Duration::from_secs(3), flush)
+            .await.unwrap().unwrap().unwrap_err();
+        assert_eq!(err.code, libc::EIO);
+        assert!(err.message.contains("spill reload failed"));
+        assert!(err.message.contains("injected plan timeout"));
+        assert!(err.message.contains(&format!("errno {}", libc::ETIMEDOUT)));
+        assert_eq!(eng.metrics.flush_claimed_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(eng.metrics.flush_claimed_batches.load(Ordering::Relaxed), 0);
+        assert_eq!(eng.metrics.flush_materialization_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(eng.writeback_errors_count.load(Ordering::Acquire), 0);
+        eng.discard(ino);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn flush_first_shard_error_still_joins_remaining_workers() {
+        let (release, wait) = oneshot::channel();
+        let first = tokio::task::spawn_blocking(|| -> Result<Vec<u8>> {
+            Err(Error::new(libc::EIO, "first"))
+        });
+        let second = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            wait.blocking_recv().unwrap();
+            Err(Error::new(libc::ENOSPC, "second"))
+        });
+        let join = join_flush_shards(vec![first, second], Vec::<u8>::new(), "test");
+        tokio::pin!(join);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut join).await.is_err());
+        release.send(()).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), join)
+            .await.unwrap().unwrap_err();
+        assert_eq!(err.code, libc::EIO);
+        assert_eq!(err.message, "first");
+    }
+
+    #[tokio::test]
+    async fn sparse_flush_bounds_all_targets_and_releases_fifo_budget() {
+        let (meta_url, mock, server) = spawn_wave2_mock_server().await;
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-sparse-budget-{}-{}",
+            std::process::id(),
+            STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (eng, _meta) = build_test_engine(meta_url, &dir);
+        let ino = 801;
+        let page = [0x42; 4096];
+        // Only 260 KiB dirty, but the 65 old bases can each be a full MiB.
+        for index in 0..65 {
+            eng.write_async(ino, index * CHUNK as u64, &page, DirectMtimeMode::Now, 0, 1)
+                .await
+                .unwrap();
+        }
+        let first = match eng.try_claim_wave_locked(WaveTarget::Single(ino), true, false, false, false) {
+            ClaimWave::Batch(wave, true) => wave,
+            _ => panic!("expected a split sparse wave"),
+        };
+        assert_eq!(first.materialized_bound, MAX_FLUSH_BATCH_BYTES);
+        assert!(first.needs_rmw_scratch);
+        assert_eq!(first.bytes_accounted, 64 * page.len() as u64);
+        assert!(first.barrier_inos.contains(&ino));
+        assert_eq!(first.inodes[&ino].chunks.keys().copied().collect::<Vec<_>>(), (0..64).collect::<Vec<_>>());
+        assert!(matches!(
+            eng.try_claim_wave_locked(WaveTarget::All, true, false, false, false),
+            ClaimWave::BlockedByInflight
+        ));
+
+        // Every charge must be released on cancellation as well as success.
+        let a = eng.reserve_materialization(MAX_FLUSH_BATCH_BYTES).await.unwrap();
+        let b = eng.reserve_materialization(MAX_FLUSH_BATCH_BYTES).await.unwrap();
+        let metrics = &eng.metrics;
+        assert_eq!(metrics.flush_materialization_bytes.load(Ordering::Acquire), FLUSH_MATERIALIZATION_LIMIT);
+        assert!(tokio::time::timeout(Duration::from_millis(10), eng.reserve_materialization(1))
+            .await.is_err());
+        let engine = Arc::clone(&eng);
+        let flush = tokio::spawn(async move { engine.execute_and_finalize_wave(first, ino, true).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while metrics.flush_materialization_waits_total.load(Ordering::Relaxed) < 2 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(eng.state.try_lock().is_ok());
+        assert_eq!(mock.lock().unwrap().read_plan_calls, 0);
+        assert_eq!(metrics.flush_claimed_batches.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.flush_claimed_bytes.load(Ordering::Relaxed), 64 * 4096);
+        drop(a);
+        drop(b);
+        tokio::time::timeout(Duration::from_secs(5), flush)
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!(metrics.flush_claimed_batches.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.flush_claimed_bytes.load(Ordering::Relaxed), 0);
+        // The suffix is still dirty and a global barrier must commit it.
+        assert_eq!(eng.dirty_bytes(), 4096);
+        eng.flush(0, true).await.unwrap();
+        assert_eq!(eng.dirty_bytes(), 0);
+        assert_eq!(mock.lock().unwrap().committed_writes.len(), 65);
+
+        // A group of proven fresh files keeps the efficient single-wave path.
+        let fresh: Vec<u64> = (900..1500).collect();
+        for &id in &fresh {
+            eng.mark_fresh_inode(id);
+            eng.write_async(id, 0, &page, DirectMtimeMode::Now, 0, 1).await.unwrap();
+        }
+        let group = match eng.try_claim_wave_locked(WaveTarget::Set(&fresh), true, false, false, false) {
+            ClaimWave::Batch(wave, false) => wave,
+            _ => panic!("fresh files should fit together"),
+        };
+        assert_eq!(group.materialized_bound, 600 * 4096);
+        assert!(!group.needs_rmw_scratch);
+        assert_eq!(group.inodes.len(), fresh.len());
+        let reject = mock.lock().unwrap().commit_calls + 1;
+        mock.lock().unwrap().fail_commit_http_on_call.insert(reject);
+        assert!(eng.execute_and_finalize_wave(group, 0, true).await.is_err());
+        assert_eq!(eng.dirty_bytes(), 600 * 4096);
+        assert_eq!(metrics.flush_claimed_batches.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.flush_claimed_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.flush_materialization_bytes.load(Ordering::Acquire), 0);
+        eng.flush(0, true).await.unwrap();
+        assert_eq!(mock.lock().unwrap().committed_writes.len(), 665);
+        assert_eq!(eng.dirty_bytes(), 0);
+        assert_eq!(eng.flush_materialization.available_permits() as u64, FLUSH_MATERIALIZATION_LIMIT);
+        assert_eq!(metrics.flush_materialization_peak_bytes.load(Ordering::Acquire), FLUSH_MATERIALIZATION_LIMIT);
+        assert_eq!(metrics.flush_materialization_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.flush_claimed_batches.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.flush_claimed_bytes.load(Ordering::Relaxed), 0);
+
+        // Known-zero sparse holes count up to max_end. Releasing an
+        // unexecuted wave must restore the data and its exact charge.
+        eng.mark_fresh_inode(1500);
+        eng.write_async(1500, (CHUNK - 1) as u64, &[7], DirectMtimeMode::Now, 0, 1)
+            .await.unwrap();
+        let hole = match eng.try_claim_wave_locked(WaveTarget::All, true, false, false, false) {
+            ClaimWave::Batch(wave, false) => wave,
+            _ => panic!("expected one sparse chunk"),
+        };
+        assert_eq!(hole.bytes_accounted, 1);
+        assert_eq!(hole.materialized_bound, CHUNK as u64);
+        assert!(!hole.needs_rmw_scratch);
+        drop(hole);
+        assert_eq!(eng.dirty_bytes(), 1);
+        assert_eq!(metrics.flush_claimed_batches.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.flush_claimed_bytes.load(Ordering::Relaxed), 0);
+        eng.discard(1500);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

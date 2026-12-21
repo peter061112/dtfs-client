@@ -3494,8 +3494,9 @@ fn convert_stat(stat: pb::Stat) -> Result<FileStat> {
 }
 
 fn convert_entry(entry: pb::DirEntry) -> Result<Entry> {
-    let name = String::from_utf8(entry.name)
-        .map_err(|_| Error::new(libc::EILSEQ, "non UTF-8 directory entry"))?;
+    let name = dtfs_proto_types::dentry::encode(&entry.name)
+        .map_err(|_| Error::new(libc::EPROTO, "invalid directory entry"))?
+        .into_owned();
     let stat = entry
         .stat
         .ok_or_else(|| Error::new(libc::EPROTO, "directory entry missing stat"))?;

@@ -5387,7 +5387,7 @@ mod tests {
         ]);
         assert!(validate_parameters(&native).is_ok());
         for (key, value) in [
-            ("kernel_server", "10.1.1.1:9"),
+            ("kernel_server", "192.0.2.1:9"),
             ("guard_binary", "/tmp/guard"),
             ("read_bps", "-1"),
             ("write_percent", "101"),

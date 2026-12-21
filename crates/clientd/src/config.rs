@@ -30,6 +30,8 @@ pub const DEFAULT_EMBEDDED_DURABLE_LRU_MAX_DIGESTS: usize = 128_000;
 pub const DEFAULT_DISK_CACHE_BYTES: u64 = 32u64 * 1024 * 1024 * 1024;
 pub const DEFAULT_DISK_CACHE_MAX_FILES: usize = 131_072;
 pub const DEFAULT_DISK_CACHE_MAX_FILES_ENV: &str = "DTFS_DISK_CACHE_MAX_FILES";
+pub const DEFAULT_DISK_CACHE_ON_WRITE: bool = true;
+pub const DEFAULT_DISK_CACHE_ON_WRITE_ENV: &str = "DTFS_DISK_CACHE_ON_WRITE";
 pub const DEFAULT_PACK_TARGET_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 200;
 pub const DEFAULT_FLUSH_DIRTY_BYTES: u64 = 8 * 1024 * 1024;
@@ -159,6 +161,10 @@ pub(crate) fn default_disk_cache_max_files() -> usize {
         .unwrap_or(DEFAULT_DISK_CACHE_MAX_FILES)
 }
 
+fn default_disk_cache_on_write() -> bool {
+    parse_env_bool(DEFAULT_DISK_CACHE_ON_WRITE_ENV, DEFAULT_DISK_CACHE_ON_WRITE)
+}
+
 /// Alias for embedded in-process `dtfs-fuse` usage of `Config`.
 pub type DataEngineConfig = Config;
 
@@ -178,6 +184,9 @@ pub struct Config {
     /// Maximum number of individual CAS files retained in Tier-3 NVMe disk cache.
     #[serde(default = "default_disk_cache_max_files")]
     pub disk_cache_max_files: usize,
+    /// Warm clean disk CAS entries from writes. Set `DTFS_DISK_CACHE_ON_WRITE=0`
+    /// to populate them only on reads and prefetch. RAM and dirty spill are independent.
+    pub disk_cache_on_write: bool,
     pub pack_target_bytes: usize,
     pub flush_interval_ms: u64,
     pub flush_dirty_bytes: u64,
@@ -282,6 +291,7 @@ impl Default for Config {
             ram_read_bytes: DEFAULT_RAM_READ_BYTES,
             disk_cache_bytes: DEFAULT_DISK_CACHE_BYTES,
             disk_cache_max_files: default_disk_cache_max_files(),
+            disk_cache_on_write: default_disk_cache_on_write(),
             pack_target_bytes: DEFAULT_PACK_TARGET_BYTES,
             flush_interval_ms: DEFAULT_FLUSH_INTERVAL_MS,
             flush_dirty_bytes: DEFAULT_FLUSH_DIRTY_BYTES,
@@ -344,6 +354,7 @@ impl Config {
             ram_read_bytes: DEFAULT_RAM_READ_BYTES,
             disk_cache_bytes: DEFAULT_DISK_CACHE_BYTES,
             disk_cache_max_files: default_disk_cache_max_files(),
+            disk_cache_on_write: default_disk_cache_on_write(),
             pack_target_bytes: DEFAULT_PACK_TARGET_BYTES,
             flush_interval_ms: DEFAULT_FLUSH_INTERVAL_MS,
             flush_dirty_bytes: DEFAULT_FLUSH_DIRTY_BYTES,

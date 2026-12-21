@@ -2073,6 +2073,38 @@ mod tests {
         assert_eq!(batcher.submit(MetaOp::Close { fh: 3 }).await.unwrap().fh, 3);
     }
 
+    #[test]
+    fn batched_creates_preserve_acl_mode_extension() {
+        use dtfs_proto_types::fuse_create_mode::encode;
+        use pb::metadata_op::Op;
+
+        let file = encode(0o666, 0o027);
+        let dir = encode(0o2777, 0o027);
+        let fifo = encode(libc::S_IFIFO | 0o666, 0o027);
+        let ops = [
+            MetaOp::CreateOpen {
+                parent: 1, name: b"file".to_vec(), mode: file, flags: 0, uid: 1, gid: 2,
+            },
+            MetaOp::Mkdir {
+                parent: 1, name: b"dir".to_vec(), mode: dir, uid: 1, gid: 2,
+            },
+            MetaOp::Mknod {
+                parent: 1, name: b"pipe".to_vec(), mode: fifo, rdev: 0,
+                uid: Some(1), gid: Some(2),
+            },
+        ];
+        for (op, expected) in ops.iter().zip([file, dir, fifo]) {
+            let bytes = op.to_pb(0).encode_to_vec();
+            let mode = match pb::MetadataOp::decode(bytes.as_slice()).unwrap().op.unwrap() {
+                Op::CreateOpen(req) => req.mode,
+                Op::Mkdir(req) => req.mode,
+                Op::Mknod(req) => req.mode,
+                _ => panic!("wrong creation operation"),
+            };
+            assert_eq!(mode, expected);
+        }
+    }
+
     // Test 5: `MetaOutcome.created` and `Symlink`/`Mknod` owner wire encoding roundtrip.
     #[test]
     fn symlink_mknod_owner_and_meta_outcome_created_wire_roundtrip() {

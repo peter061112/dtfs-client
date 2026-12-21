@@ -195,6 +195,10 @@ int32_t dtfs_local_list_cookie(DtfsLocalHandle *h,
                                uint32_t gid,
                                DtfsListCookieOutC *out_page);
 
+/* create_open, mkdir and mknod accept ordinary Linux modes. FUSE v2 may
+ * carry the masked-out rwx bits in mode[24:16] when mode[31:25] == 0x2d.
+ * The low 16 bits always contain the conservative, umask-applied mode.
+ * See dtfs_proto_types::fuse_create_mode for default ACL inheritance. */
 int32_t dtfs_local_create_open(DtfsLocalHandle *h,
                                uint64_t parent,
                                DtfsSliceC name,

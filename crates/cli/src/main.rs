@@ -23,10 +23,11 @@ const USAGE: &str = "DTFS\n\
       [--cache-dir PATH] [--bos-config PATH] [--local-backend PATH] [--local-admin-socket PATH]\n\
       [--max-rss-bytes N] [--max-read-iops N] [--max-write-iops N] [--max-meta-iops N] [--max-read-bps N] [--max-write-bps N] [--quota-bytes N] [--quota-files N]\n\
   dtfs mount MOUNTPOINT [--root /] [--driver fuse|kernel] [--auth token|device|anonymous] [--local-server] [--max-entries N] [--allow-other true|false]\n\
+      [--clean-page-target-bytes N]\n\
       [--fuse-engine auto|v2|legacy] [--direct-bos true|false] [--data-plane auto|embedded|clientd|legacy] [--clientd-addr IP:PORT]\n\
       [--cache-dir PATH] [--ram-write-bytes N] [--ram-read-bytes N] [--disk-cache-bytes N] [--pack-target-bytes N] [--flush-interval-ms N] [--flush-dirty-bytes N]\n\
       [--bos-max-concurrency N] [--bos-access-key-env VAR] [--bos-secret-key-env VAR] [--fuse-workers N] [--fuse-max-background N] [--fuse-writeback true|false]\n\
-      [--fuse-splice auto|on|off|true|false] [--fuse-passthrough auto|on|off|true|false] [--fuse-io-uring auto|on|off|true|false] [--fuse-request-timeout N] [--metrics-listen IP:PORT] [--coherence-endpoint URL|off] [--coherence-lease-ttl-secs N] [--read-only true|false]\n\
+      [--fuse-splice auto|on|off|true|false] [--fuse-passthrough auto|on|off|true|false] [--fuse-io-uring auto|on|off|true|false] [--fuse-exclusive-positive-cache true|false] [--fuse-request-timeout N] [--metrics-listen IP:PORT] [--coherence-endpoint URL|off] [--coherence-lease-ttl-secs N] [--read-only true|false]\n\
       [--statfs-usage global|mount_root|path] [--max-rss-bytes N] [--max-dirty-bytes N] [--max-spill-bytes N] [--max-cached-inodes N] [--max-open-files N]\n\
       [--max-read-iops N] [--max-write-iops N] [--max-meta-iops N] [--max-read-bps N] [--max-write-bps N] [--quota-bytes N] [--quota-files N]\n\
       [--cache-profile compat|isolated-cache|isolated-writeback] [--metadata-ttl-ms N] [--rpc-endpoint HOST:PORT] [--rpc-concurrency N] [--data-transport raw-http|raw-batch-http|raw-rw-batch-http|peer-http|peer-write-http|peer-batch-http|peer-write-batch-http|peer-write-rw-batch-http|peer-page-write-rw-batch-http]\n\
@@ -47,9 +48,12 @@ const USAGE: &str = "DTFS\n\
 Global: --endpoint URL[,URL] --token-file FILE --cache-bytes N --cache-percent N --max-inflight N\n\
         --read-bps N --write-bps N --timeout-seconds N\n\
         --cache-disk PATH [--cache-disk-bytes N] [--cache-disk-percent 1..90] [--cache-disk-block-bytes N] [--cache-disk-min-free-bytes N] [--cache-disk-verify true|false] [--cache-disk-dirty-bytes N] [--cache-disk-meta-bytes N]\n\
---cache-disk enables the client-local ephemeral-disk read cache under PATH (absolute; put it on the node's elastic ephemeral disk / local NVMe). The effective budget is the smaller of --cache-disk-bytes (0 derives) and --cache-disk-percent of the backing filesystem total (default 50); LRU entries are evicted to stay inside it and --cache-disk-min-free-bytes (default 1 GiB) is kept free for the rest of the node. The tier caches immutable verified chunks only, is rebuilt by scanning on restart, and never sits on a write's return path: direct-I/O (O_DIRECT-class) operations bypass it entirely. On peer read-plan transports a verified hit serves the planned extent from disk and skips the peer data request (the authority read_plan RPC still runs; it is where the content digest comes from; default authority byte transports have no chunk identity and are unaffected). Disk errors or a full disk degrade to a cache miss, never to an IO error. --cache-disk-dirty-bytes N (default 0 = off) additionally enables isolated-writeback dirty staging under PATH/dirty: acknowledged-but-unsent bytes may move there asynchronously, raising the capacity ceiling to memory budget + N. Staging is volatile and never persistence: fsync still completes the server durable barrier, close/publish still wait for server receipt, a client crash loses staged bytes within the existing volatile window, and a remount discards the staging directory without replay. --cache-disk-meta-bytes N (default 0 = off) adds a session-scoped directory-snapshot second tier under PATH/meta for isolated mounts: entries keep the ORIGINAL reply TTL deadline (never extended), local namespace mutations delete the affected snapshots immediately, only complete listings are stored (so a negative lookup is a real TTL answer), a remount discards the namespace, and the capacity is independent of dirty staging.\n\
+For legacy FUSE, --cache-disk enables the client-local ephemeral-disk read cache under PATH (absolute; put it on the node's elastic ephemeral disk / local NVMe). The effective budget is the smaller of --cache-disk-bytes (0 derives) and --cache-disk-percent of the backing filesystem total (default 50); LRU entries are evicted to stay inside it and --cache-disk-min-free-bytes (default 1 GiB) is kept free for the rest of the node. The tier caches immutable verified chunks only, is rebuilt by scanning on restart, and never sits on a write's return path: direct-I/O (O_DIRECT-class) operations bypass it entirely. On peer read-plan transports a verified hit serves the planned extent from disk and skips the peer data request (the authority read_plan RPC still runs; it is where the content digest comes from; default authority byte transports have no chunk identity and are unaffected). Disk errors or a full disk degrade to a cache miss, never to an IO error. --cache-disk-dirty-bytes N (default 0 = off) additionally enables isolated-writeback dirty staging under PATH/dirty: acknowledged-but-unsent bytes may move there asynchronously, raising the capacity ceiling to memory budget + N. Staging is volatile and never persistence: fsync still completes the server durable barrier, close/publish still wait for server receipt, a client crash loses staged bytes within the existing volatile window, and a remount discards the staging directory without replay. --cache-disk-meta-bytes N (default 0 = off) adds a session-scoped directory-snapshot second tier under PATH/meta for isolated mounts: entries keep the ORIGINAL reply TTL deadline (never extended), local namespace mutations delete the affected snapshots immediately, only complete listings are stored (so a negative lookup is a real TTL answer), a remount discards the namespace, and the capacity is independent of dirty staging.\n\
+Kernel --cache-disk-dirty-bytes N requires --cache-disk PATH, --exclusive true and a writable mount. Load dtfs.ko with cache_disk_enable=1 and pre-create the local directory. Omit the option to inherit the module setting, use 0 to disable staging, or request 4096..1099511627776 bytes (capped by disk capacity). Staging is volatile and does not change --fsync.\n\
 Kernel mount additionally requires --kernel-server IPv4:port and --token-file FILE; it talks DTF1 directly and does not contact the HTTP control plane, so --endpoint is only needed when --root PATH must be resolved to an inode. --root-ino N mounts server inode N directly (default 1, the server root) and is an alternative to --root. --rpc-slots N bounds requests (default 32, max 64), --cache-bytes N is the SINGLE client memory cap (page cache incl. dirty+read pages, transport buffers and the dedup cache together never exceed it; absolute bytes or omitted in favour of --cache-percent N, default 10% of node RAM) and --sock-buf-bytes N sets the per-socket buffer (default 4 MiB) and --dirty-age-ms N sets the writeback target age (default 1000, range 100..=10000). --meta-batch true|false (default true) is the META_BATCH(op35) regression switch: false makes CLOSE/SETATTR go out one op per round trip even when the server grants the capability; it fixes at mount time and mount options then show meta_batch=off.\n\
+Kernel-only --clean-page-target-bytes N sets a soft target for low-priority background reclaim of synchronized clean pages from closed, unmapped files. Use a multiple of 4096 up to the mount cache budget. Zero or omission disables this option.\n\
 --report-fstype ext4|xfs|btrfs is an explicit, off-by-default compatibility option: statfs then reports that backing filesystem magic (plus a stable f_fsid) so consumers that gate on f_type accept the mount; without it statfs reports the DTFS magic.\n\
+--gds-ext4-dir PATH enables read-only GDS snapshots for immutable datasets with --driver kernel. Use a dedicated root-owned 0700 directory on writable ext4. Implies --read-only true and --report-fstype ext4. Remount to refresh snapshots.\n\
 --fsync memory is the DTFS tmp-fs speed mode: it must match the server's fsync=memory policy; the client flushes dirty pages through WRITE frames and skips the extra FSYNC barrier RPC. durable (default) keeps the checkpoint barrier.\n\
 --exclusive true claims the mount root exclusively (a second client on an intersecting root gets EBUSY); the FUSE driver requires --cache-profile=isolated-writeback.\n\
 The client cache budget defaults to 10% of node memory (--cache-percent, capped by an explicit --cache-bytes); read cache, batch frames and the writeback queue all reserve from it.\n\
@@ -113,8 +117,10 @@ impl Args {
                     "local-meta",
                     "sock-buf-bytes",
                     "dirty-age-ms",
+                    "clean-page-target-bytes",
                     "meta-batch",
                     "report-fstype",
+                    "gds-ext4-dir",
                     "statfs-usage",
                     "fsync",
                     "rpc-endpoint",
@@ -174,6 +180,7 @@ impl Args {
                     "fuse-splice",
                     "fuse-passthrough",
                     "fuse-io-uring",
+                    "fuse-exclusive-positive-cache",
                     "fuse-request-timeout",
                     "metrics-listen",
                     "coherence-endpoint",
@@ -539,6 +546,7 @@ const FUSE_V2_ALL_OPTIONS: &[&str] = &[
     "fuse-writeback",
     "fuse-splice",
     "fuse-passthrough",
+    "fuse-exclusive-positive-cache",
     "fuse-io-uring",
     "fuse-request-timeout",
     "metrics-listen",
@@ -555,6 +563,7 @@ const FUSE_V2_TRIGGER_OPTIONS: &[&str] = &[
     "fuse-max-background",
     "fuse-writeback",
     "fuse-passthrough",
+    "fuse-exclusive-positive-cache",
     "fuse-io-uring",
     "fuse-splice",
     "fuse-request-timeout",
@@ -1453,6 +1462,7 @@ fn build_fuse_v2_config(
     cfg.splice = tri_state_bool_option(args, "fuse-splice", true)?;
     cfg.passthrough = tri_state_bool_option(args, "fuse-passthrough", true)?;
     cfg.io_uring = tri_state_bool_option(args, "fuse-io-uring", true)?;
+    cfg.exclusive_positive_cache = bool_option_default(args, "fuse-exclusive-positive-cache", false)?;
     if args.options.contains_key("fuse-request-timeout") {
         let raw = args.number("fuse-request-timeout", 0)?;
         cfg.request_timeout_secs = u16::try_from(raw).map_err(|_| {
@@ -1658,6 +1668,8 @@ fn build_fuse_v2_config(
         cfg.local_server_config_json = Some(local_cfg.to_string());
     }
 
+    cfg.validate_exclusive_positive_cache()
+        .map_err(|reason| Error::new(libc::EINVAL, reason))?;
     Ok(cfg)
 }
 /// `snapshot upload --action` (A3-9): the daemon implements
@@ -1706,9 +1718,9 @@ fn checked_usize(n: u64) -> Result<usize> {
 }
 /// Phase 4 local-disk cache overrides for a kernel mount: `--cache-disk`
 /// maps to `cache_disk_path=`, plus `--cache-disk-bytes`,
-/// `--cache-disk-percent` and `--cache-disk-verify`.  The node-level
+/// `--cache-disk-percent`, `--cache-disk-verify` and `--cache-disk-dirty-bytes`. The node-level
 /// `--cache-disk-min-free-bytes`/`--cache-disk-block-bytes` and the FUSE
-/// dirty/meta tiers were already refused by the caller's FUSE-only list.
+/// metadata tier were already refused by the caller's FUSE-only list.
 fn kernel_cache_disk_options(args: &Args) -> Result<kernel::CacheDiskOptions> {
     let path = args.options.get("cache-disk").cloned();
     let bytes = args
@@ -1737,13 +1749,29 @@ fn kernel_cache_disk_options(args: &Args) -> Result<kernel::CacheDiskOptions> {
             ))
         }
     };
+    let dirty_bytes = args
+        .options
+        .get("cache-disk-dirty-bytes")
+        .map(|value| {
+            // Match dtfs_cdisk_parse_u64: at most 20 unsigned decimal digits.
+            if value.len() > 20 || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::new(libc::EINVAL, "invalid --cache-disk-dirty-bytes"));
+            }
+            args.number("cache-disk-dirty-bytes", 0)
+        })
+        .transpose()?;
     let options = kernel::CacheDiskOptions {
         path,
         bytes,
         percent,
         verify,
+        dirty_bytes,
     };
     options.validate()?;
+    options.validate_staging(
+        bool_option(args, "exclusive")?,
+        bool_option_default(args, "read-only", args.options.contains_key("gds-ext4-dir"))?,
+    )?;
     Ok(options)
 }
 /// Deterministic aggregate over sorted per-entry lines (path/kind/mode/size/
@@ -1836,6 +1864,36 @@ fn resolve_bearer_token_with_store(
     Ok(String::new())
 }
 
+fn kernel_gds_ext4_dir(args: &Args) -> Result<Option<&Path>> {
+    let Some(raw) = args.options.get("gds-ext4-dir") else {
+        return Ok(None);
+    };
+    if args.words.first().map(String::as_str) != Some("mount")
+        || args.opt("driver", "fuse") != "kernel"
+    {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--gds-ext4-dir requires mount --driver kernel",
+        ));
+    }
+    if !bool_option_default(args, "read-only", true)? || args.opt("report-fstype", "ext4") != "ext4"
+    {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--gds-ext4-dir requires read-only ext4 snapshots",
+        ));
+    }
+    // A trailing slash or '/.' would defeat O_NOFOLLOW on the last component.
+    if !raw.starts_with('/')
+        || raw[1..]
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(Error::new(libc::EINVAL, "--gds-ext4-dir requires an absolute non-root directory without traversal or trailing slash"));
+    }
+    Ok(Some(Path::new(raw)))
+}
+
 fn run(args: Args) -> Result<()> {
     let args = normalize_cli_command(args)?;
     let command = args.words.first().map(String::as_str).unwrap_or("help");
@@ -1863,6 +1921,7 @@ fn run(args: Args) -> Result<()> {
         return Err(Error::new(libc::EINVAL, "--auth applies only to mount"));
     }
     let driver = args.opt("driver", "fuse");
+    let gds_ext4_dir = kernel_gds_ext4_dir(&args)?;
     if args.options.contains_key("writeback-max-background")
         && (command != "mount" || driver != "fuse")
     {
@@ -1899,6 +1958,7 @@ fn run(args: Args) -> Result<()> {
             "local-meta",
             "sock-buf-bytes",
             "dirty-age-ms",
+            "clean-page-target-bytes",
             "meta-batch",
             "report-fstype",
             "statfs-usage",
@@ -2138,7 +2198,7 @@ fn run(args: Args) -> Result<()> {
     let mut _ephemeral_device_token_file: Option<EphemeralTokenFile> = None;
     if command == "mount" && auth_mode == "device" {
         let mount_root = validate_mount_root(&args.opt("root", "/"))?;
-        let read_only = bool_option(&args, "read-only")?;
+        let read_only = bool_option_default(&args, "read-only", gds_ext4_dir.is_some())?;
         let creds_path = dtfs_client::auth::default_credentials_path()?;
         let cred = match dtfs_client::auth::load_valid_credential_for_mount(
             &creds_path,
@@ -2381,11 +2441,10 @@ fn run(args: Args) -> Result<()> {
             "cache-profile",
             "metadata-ttl-ms",
             // Node-level module parameters only (prd/local-disk-cache.md
-            // Phase 4), and FUSE-only staging tiers: refused explicitly,
+            // Phase 4), and the FUSE-only metadata tier: refused explicitly,
             // never silently ignored.
             "cache-disk-block-bytes",
             "cache-disk-min-free-bytes",
-            "cache-disk-dirty-bytes",
             "cache-disk-meta-bytes",
             "prefetch",
             "prefetch-meta-ttl-ms",
@@ -2470,6 +2529,11 @@ fn run(args: Args) -> Result<()> {
             exclusive: bool_option(&args, "exclusive")?,
             local_meta: local_meta_option(&args)?,
             dirty_age_ms: args.number("dirty-age-ms", kernel::DEFAULT_DIRTY_AGE_MS)?,
+            clean_page_target_bytes: args
+                .options
+                .get("clean-page-target-bytes")
+                .map(|_| args.number("clean-page-target-bytes", 0))
+                .transpose()?,
             meta_batch: meta_batch_option(&args)?,
             read_bps: args
                 .options
@@ -2607,7 +2671,8 @@ fn run(args: Args) -> Result<()> {
             root_ino,
             Path::new(args.word(1)?),
             &mount_options,
-            bool_option(&args, "read-only")?,
+            bool_option_default(&args, "read-only", gds_ext4_dir.is_some())?,
+            gds_ext4_dir,
         );
     }
     // du/df answer from the mount's own statvfs and the kernel server's
@@ -2721,6 +2786,7 @@ fn run(args: Args) -> Result<()> {
                 || args.options.contains_key("sock-buf-bytes")
                 || args.options.contains_key("local-meta")
                 || args.options.contains_key("dirty-age-ms")
+                || args.options.contains_key("clean-page-target-bytes")
                 || args.options.contains_key("meta-batch")
                 || args.options.contains_key("report-fstype")
                 || args.options.contains_key("fsync")
@@ -2864,7 +2930,7 @@ fn run(args: Args) -> Result<()> {
                 let _contract_guard =
                     publish_v2_mount_contract(mountpoint, &contract_line, &contract_doc);
                 drop(client);
-                return dtfs_fuse::v2::fs::mount_v2(cfg).map_err(|e| Error::new(e.code, e.message));
+                return dtfs_fuse::v2::fs::mount_v2_daemon(cfg).map_err(|e| Error::new(e.code, e.message));
             }
 
             if args.options.contains_key("read-only") {
@@ -4707,12 +4773,62 @@ mod tests {
     }
 
     #[test]
+    fn gds_ext4_dir_only_accepts_readonly_kernel_mounts() {
+        let parse = |words: &[&str]| Args::parse(words.iter().copied().map(str::to_owned)).unwrap();
+        let plain = parse(&["mount", "/mnt", "--driver=kernel"]);
+        assert_eq!(kernel_gds_ext4_dir(&plain).unwrap(), None);
+        let words = [
+            "mount",
+            "/mnt",
+            "--driver=kernel",
+            "--gds-ext4-dir",
+            "/cache",
+        ];
+        let args = parse(&words);
+        assert_eq!(
+            kernel_gds_ext4_dir(&args).unwrap(),
+            Some(Path::new("/cache"))
+        );
+        for flag in [
+            "--read-only=false",
+            "--report-fstype=xfs",
+            "--report-fstype=btrfs",
+        ] {
+            let mut invalid = words.to_vec();
+            invalid.push(flag);
+            assert_eq!(run(parse(&invalid)).unwrap_err().code, libc::EINVAL);
+        }
+        for invalid in [
+            vec!["mount", "/mnt", "--driver=fuse", "--gds-ext4-dir=/cache"],
+            vec!["stat", "/", "--gds-ext4-dir=/cache"],
+            vec![
+                "mount",
+                "/mnt",
+                "--driver=kernel",
+                "--gds-ext4-dir=relative",
+            ],
+            vec![
+                "mount",
+                "/mnt",
+                "--driver=kernel",
+                "--gds-ext4-dir=/cache/.",
+            ],
+        ] {
+            assert!(run(parse(&invalid))
+                .unwrap_err()
+                .message
+                .contains("--gds-ext4-dir"));
+        }
+    }
+
+    #[test]
     fn kernel_claim_options_are_mount_and_kernel_only() {
         // Any non-mount command rejects the kernel claim/tuning options early.
         for option in [
             "--exclusive=true",
             "--sock-buf-bytes=1048576",
             "--dirty-age-ms=500",
+            "--clean-page-target-bytes=4096",
             "--meta-batch=false",
         ] {
             let args =
@@ -4730,6 +4846,7 @@ mod tests {
         for option in [
             "--sock-buf-bytes=1048576",
             "--dirty-age-ms=500",
+            "--clean-page-target-bytes=4096",
             "--meta-batch=false",
         ] {
             let args = Args::parse(
@@ -5046,6 +5163,55 @@ mod tests {
     }
 
     #[test]
+    fn kernel_dirty_disk_requires_explicit_exclusive_writable_cache() {
+        let parse = |flags: &[&str]| {
+            let args = Args::parse(
+                ["mount", "/mnt", "--driver=kernel", "--cache-disk-dirty-bytes=4096"]
+                    .into_iter()
+                    .chain(flags.iter().copied())
+                    .map(str::to_owned),
+            )
+            .unwrap();
+            kernel_cache_disk_options(&args)
+        };
+        let path = "--cache-disk=/var/lib/dtfs-cache";
+        let exclusive = "--exclusive=true";
+        assert_eq!(parse(&[path, exclusive]).unwrap().dirty_bytes, Some(4096));
+        for flags in [
+            vec![exclusive],
+            vec![path],
+            vec![path, "--exclusive=false"],
+            vec![path, exclusive, "--read-only=true"],
+            vec![path, exclusive, "--gds-ext4-dir=/var/lib/snapshot"],
+        ] {
+            assert_eq!(parse(&flags).unwrap_err().code, libc::EINVAL, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn kernel_dirty_disk_limits_match_native_parser() {
+        let parse = |value: &str| {
+            let args = Args::parse(
+                [
+                    "mount", "/mnt", "--driver=kernel", "--cache-disk=/nvme/cache",
+                    "--exclusive=true", "--cache-disk-dirty-bytes", value,
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            )
+            .unwrap();
+            kernel_cache_disk_options(&args)
+        };
+        for bytes in [0, 4096, 4097, 1u64 << 40] {
+            assert_eq!(parse(&bytes.to_string()).unwrap().dirty_bytes, Some(bytes));
+        }
+        for value in ["4095", "1099511627777", "+4096", "4096 ", "-1", "4KiB",
+                      "18446744073709551616", "000000000000000004096"] {
+            assert_eq!(parse(value).unwrap_err().code, libc::EINVAL, "{value}");
+        }
+    }
+
+    #[test]
     fn kernel_mount_rejects_node_level_and_fuse_only_cache_disk_flags() {
         // These flags are not mount options in the frozen kernel contract:
         // they must fail through the kernel branch's FUSE-only list instead
@@ -5058,7 +5224,6 @@ mod tests {
         for flag in [
             "--cache-disk-block-bytes",
             "--cache-disk-min-free-bytes",
-            "--cache-disk-dirty-bytes",
             "--cache-disk-meta-bytes",
         ] {
             let args = Args::parse(
@@ -6353,6 +6518,44 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "fuse")]
+    #[test]
+    fn fuse_exclusive_positive_cache_requires_explicit_local_authority() {
+        use dtfs_fuse::v2::data_plane::DataPlaneMode;
+        let build = |extra: &[&str], exclusive: bool| {
+            let args = Args::parse(
+                ["mount", "/mnt/v2", "--fuse-engine", "v2"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(str::to_owned),
+            )
+            .unwrap();
+            build_fuse_v2_config(
+                &args,
+                "http://127.0.0.1:7940",
+                "127.0.0.1:7941",
+                "fixture".to_owned(),
+                Path::new("/mnt/v2"),
+                DataPlaneMode::Embedded,
+                exclusive,
+                true,
+                30,
+            )
+        };
+        assert!(!build(&[], true).unwrap().exclusive_positive_cache);
+        let required = [
+            "--fuse-exclusive-positive-cache=true",
+            "--local-backend=/tmp/fixture",
+            "--coherence-endpoint=http://127.0.0.1:7942",
+        ];
+        assert!(build(&required, true).unwrap().exclusive_positive_cache);
+        assert_eq!(build(&required, false).unwrap_err().code, libc::EINVAL);
+        assert_eq!(build(&required[..2], true).unwrap_err().code, libc::EINVAL);
+        let mut remote = required;
+        remote[2] = "--coherence-endpoint=http://192.0.2.1:7942";
+        assert_eq!(build(&remote, true).unwrap_err().code, libc::EINVAL);
+    }
+
     #[test]
     fn fuse_v2_config_maps_all_flags_defaults_and_overrides() {
         use dtfs_fuse::v2::data_plane::DataPlaneMode;
@@ -6840,8 +7043,8 @@ mod tests {
 
         // Explicit --rpc-endpoint wins with no warning.
         assert_eq!(
-            resolve_default_rpc_endpoint(Some("10.0.0.2:7941"), "http://10.0.0.1:7940", None),
-            ("10.0.0.2:7941".to_owned(), None)
+            resolve_default_rpc_endpoint(Some("192.0.2.2:7941"), "http://192.0.2.1:7940", None),
+            ("192.0.2.2:7941".to_owned(), None)
         );
         // Server status rpc_endpoint / wildcard fuse_listen is honored.
         assert_eq!(

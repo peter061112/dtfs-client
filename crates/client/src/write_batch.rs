@@ -1019,6 +1019,54 @@ mod tests {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock));
     }
 
+    #[test]
+    fn write_many_at_splits_after_32_and_keeps_short_and_failed_acks_in_order() {
+        let (client, listener) = fixture();
+        let server = thread::spawn(move || {
+            for range in [0u8..32, 32..33] {
+                let (socket, _, frame) = request(&listener, "/api/v1/write-batch");
+                let mut records = frame.strip_prefix(b"DTFWB001").unwrap();
+                let mut results = Vec::new();
+                for index in range {
+                    let n = if index == 31 { 16384 } else { 3 };
+                    let (record, tail) = records.split_at(28 + n);
+                    records = tail;
+                    assert_eq!(&record[..8], &7u64.to_le_bytes());
+                    assert_eq!(&record[8..16], &(100 + u64::from(index)).to_le_bytes());
+                    assert_eq!(
+                        &record[16..24],
+                        &(4095 + 2 * u64::from(index)).to_le_bytes()
+                    );
+                    assert_eq!(&record[24..28], &(n as u32).to_le_bytes());
+                    assert_eq!(&record[28..], vec![index; n]);
+                    results.push(match index {
+                        30 => (libc::EDQUOT, 0),
+                        31 => (0, 4097),
+                        32 => (libc::EAGAIN, 0),
+                        _ => (0, 3),
+                    });
+                }
+                assert!(records.is_empty());
+                reply(socket, &batch_reply(&results));
+            }
+            listener
+        });
+        let payloads: Vec<_> = (0u8..33)
+            .map(|i| vec![i; if i == 31 { 16384 } else { 3 }])
+            .collect();
+        let items: Vec<_> = (0u64..)
+            .zip(&payloads)
+            .map(|(i, data)| (100 + i, 4095 + i * 2, 0, data.as_slice()))
+            .collect();
+        let results = client.write_many_at(7, &items);
+        assert_no_more(&server.join().unwrap());
+        assert_eq!(results.len(), 33);
+        assert!(results[..30].iter().all(|r| matches!(r, Ok(3))));
+        assert_eq!(results[30].as_ref().unwrap_err().code, libc::EDQUOT);
+        assert_eq!(results[31].as_ref().copied().unwrap(), 4097);
+        assert_eq!(results[32].as_ref().unwrap_err().code, libc::EAGAIN);
+    }
+
     // P1-9: `write_many_at` must acquire `data_gate` like single writes.
     #[test]
     fn write_many_at_enforces_data_gate() {

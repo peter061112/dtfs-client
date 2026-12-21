@@ -11,6 +11,7 @@
 #include <linux/workqueue.h>
 #include <linux/spinlock.h>
 #include <linux/list.h>
+#include <linux/rbtree.h>
 #include <linux/completion.h>
 #include <linux/jiffies.h>
 #include <linux/wait.h>
@@ -201,9 +202,15 @@ struct dtfs_slot_pool {
 };
 struct dtfs_budget {
  atomic64_t used;
+ /* Owned by the page reference even after sb teardown. Units are pages. */
+ atomic64_t charged_pages;
+ atomic64_t page_returns;
  u64 limit;
  refcount_t refs;
  atomic64_t inodes_live;
+ atomic64_t dir_entries_live, dir_entry_bytes, dir_index_bytes;
+ atomic64_t dir_alloc_failures, dir_reclaimed, dir_index_failures;
+ atomic64_t dir_remote_switches, dir_remote_lookups, dir_remote_readdir;
  atomic64_t dirty_bytes;
  atomic64_t wb_inflight_bytes;
  atomic_t writer_leased;
@@ -262,18 +269,16 @@ struct dtfs_read_worker {
  * the worker only copies bytes.  With `buffer` set the bytes land in a
  * kernel buffer instead of a page. */
 /* ---- local-first metadata (2026-11-12) ---- */
-/* One directory entry in the client-authoritative snapshot.  The stat is the
- * entry's state when the snapshot was taken; once the inode is instantiated
- * the inode itself is authoritative.  Cookie is client-assigned and stable
- * for the entry's lifetime (READDIR seekdir semantics). */
+/* Only the name, identity, type and journal dependency survive a lookup.
+ * Mutable attributes come from a live inode or GETATTR. The client cookie
+ * stays stable for the lifetime of this entry (seekdir semantics). */
 struct dtfs_dir_ent {
  struct list_head node;
  struct hlist_node hnode;   /* B14: name-index chain (see dir_hash) */
  u64 ino;
  u64 cookie;
  u64 create_seq;   /* journal seq of the inode's CREATE (0 = server-known) */
- u32 len;
- struct dtfs_stat stat;
+ u32 len, kind;
  char name[];
 };
 /* One queued metadata-journal record; body layout mirrors dtf1_proto.h. */
@@ -363,6 +368,7 @@ struct dtfs_dedup_prov {
   * at 1) and claim_root collides across servers, so together they could
   * make two different servers look like one and silently elide a WRITE. */
  u64 claim_epoch;
+ u64 content_id;             /* unique identity of the retained byte copy */
  u32 len, hash;
 };
 struct dtfs_rcache_entry {
@@ -412,6 +418,7 @@ struct dtfs_disk_entry {
  u64 ino, offset;
  /* H4: claim grant epoch this block was fetched under (see rcache). */
  u64 server_epoch;
+ u64 wgen; /* generation when the underlying read started, before async fill */
  u32 len;
  u32 meta_charge;
  atomic_t refs;
@@ -449,6 +456,7 @@ struct dtfs_disk_store {
  atomic64_t hits, misses, fills, evictions;
  atomic64_t bypassed_full, bypassed_error, corrupt, direct_bypassed;
  atomic64_t fill_errors, fill_dropped, orphaned;
+ atomic64_t io_charge, io_peak, io_refused, stale_fills;
  atomic64_t read_timeouts, gate_bypass, gate_recovered;
 };
 /* G11 W2 isolated-writeback dirty staging (prd/local-disk-cache.md A04 /
@@ -545,6 +553,7 @@ struct dtfs_stage {
  atomic64_t read_bytes;            /* foreground bytes served locally */
  atomic64_t reads;                 /* foreground reads served locally */
  atomic64_t order_defers;          /* fresh frames deferred behind staging */
+ atomic64_t cancel_waits;          /* barriers waiting on a cancelled upload */
  atomic64_t full_bypass;           /* staging skipped at the capacity bound */
  atomic64_t demote_events;         /* send-stall demotion windows armed */
  atomic64_t demote_bytes;          /* bytes staged because of a send stall */
@@ -634,6 +643,8 @@ struct dtfs_pool {
  struct list_head dedup_buckets[DTFS_DEDUP_BUCKETS];
  struct list_head dedup_lru;
  u64 dedup_cap, dedup_used;
+ u64 dedup_serial;
+ unsigned int dedup_entries;
  struct hlist_head prov_buckets[DTFS_PROV_BUCKETS];
  struct hlist_head prov_ino_buckets[DTFS_PROV_BUCKETS];
  struct list_head prov_lru;
@@ -659,6 +670,21 @@ struct dtfs_pool {
 struct dtfs_hotstats {
  u64 write_enter, write_begin, caps_cached;
 };
+/* Separate generations let a live policy update disable one quota without
+ * traversing or resetting the other ledger in the admission path. */
+struct dtfs_quota_index {
+ struct rb_root root;
+ u64 epoch;
+ u64 server_limit;
+ u64 mount_limit;
+ bool configured;
+ unsigned long cursor;
+ unsigned long end;
+ atomic64_t used;
+ atomic64_t probed;
+ atomic64_t recovered;
+};
+
 struct dtfs_sb {
  struct sockaddr_in address;
  char *token;
@@ -849,8 +875,14 @@ struct dtfs_sb {
  u32 caps_granted, caps_data_proto;
  unsigned long meta_ttl;
  u64 mount_id;
+ /* Optional, mount-local ext4 snapshots; never used by ordinary mounts. */
+ struct file *gds_dir;
+ struct xarray gds_files;
+ struct mutex gds_lock;
+ u64 gds_bytes, gds_output_ino;
+ u32 gds_count;
  /* Optional backing-filesystem type reported by statfs (0 = DTFS_MAGIC,
-  * set only by the explicit report_fstype= mount option) plus its stable
+  * set by explicit report_fstype= or gds_ext4_fd=) plus its stable
   * f_fsid.  Ordinary mounts never change statfs semantics. */
  u32 report_fstype;
  u64 report_fsid;
@@ -911,6 +943,10 @@ struct dtfs_sb {
  /* Rotating reclaim window so admission cost stays bounded on many large
   * files instead of walking every mapping completely. */
  atomic_t reclaim_window;
+ /* Only the per-mount pool watcher advances mapped_cursor. */
+ unsigned long mapped_cursor;
+ atomic_t read_budget_waiters;
+ atomic_t write_budget_waiters;
  /* B14: rate limit for client-side VFS cache eviction under metadata
   * budget pressure (dtfs_meta_evict). */
  unsigned long meta_evict_at;
@@ -957,6 +993,13 @@ struct dtfs_sb {
  struct dtfs_hotstats __percpu *hot;
  atomic64_t ev_cohort_batches, ev_wb_frames, ev_wb_open;
  atomic64_t ev_wb_errors, ev_reclaim_freed, ev_wb_gone;
+ atomic64_t ev_page_local_denied, ev_page_pool_denied;
+ atomic64_t ev_reclaim_fg_windows, ev_reclaim_fg_progress;
+ atomic64_t ev_mapped_scanned, ev_mapped_attempts, ev_mapped_unmapped, ev_mapped_invalidated;
+ atomic64_t ev_mapped_multi_seen, ev_mapped_multi_attempts, ev_mapped_multi_invalidated;
+ atomic64_t ev_mapped_writer_invalidated;
+ atomic64_t ev_mapped_missing, ev_mapped_lock_skipped, ev_mapped_zero_maps, ev_mapped_over_limit;
+ atomic64_t ev_mapped_excluded, ev_ra_pressure_declined;
  atomic64_t ev_meta_evictions;
  /* Feature 1 (Bazel digest xattr) counters (lazy PRD revision). */
  atomic64_t ev_digest_gets, ev_digest_lazy_sets, ev_digest_eager_sets;
@@ -998,6 +1041,8 @@ struct dtfs_sb {
   * concurrency / RTT; these numbers plus the occupancy high-water marks
   * separate "client serialized the frames" from "the peer answered slowly". */
  atomic64_t ev_wb_rpc_count, ev_wb_rpc_ns, ev_wb_rpc_ns_max;
+ atomic64_t ev_wb_send_ns, ev_wb_reply_ns, ev_wb_dedup_ns, ev_wb_short_send;
+ atomic64_t ev_fsync_drain_ns, ev_fsync_ack_ns, ev_fsync_acks;
  atomic64_t ev_wb_active_max, ev_wb_queued_max;
  /* W2 write-frame geometry (2026-11-20): largest writeback frame payload
   * actually acknowledged (bytes; 0 = none yet), how many acknowledged
@@ -1130,6 +1175,7 @@ struct dtfs_sb {
   * reserve, the bounded reclaim retries made, and the retries that kept
   * the window. */
  atomic64_t ev_ra_reserve_fail;
+ atomic64_t ev_ra_charge_batches, ev_ra_charged_pages;
  atomic64_t ev_ra_retry_ok;
  atomic64_t ev_getattr_local, ev_getattr_rpc, ev_setattr_local;
  atomic64_t ev_setattr_rpc;
@@ -1205,6 +1251,10 @@ struct dtfs_sb {
   * s_inode_list_lock head-restarting soft lockups at 50M files). */
  struct xarray live_inodes;
  unsigned long reclaim_cursor;
+ /* Optional idle page target. Only pool_watch advances this cursor. */
+ u64 clean_page_target_bytes;
+ unsigned long clean_page_cursor;
+ atomic64_t clean_page_scans, clean_page_invalidated;
  unsigned long coherence_inval_cursor;
 
  /* v0.3: FUSE v2 steady-state memory model — bounded clean unopened LRU and
@@ -1215,6 +1265,7 @@ struct dtfs_sb {
  struct delayed_work meta_trim_work;
  bool meta_trim_initialized;
  atomic64_t ev_meta_trim_pruned;
+ atomic64_t ev_clean_listed_drops;
 
  /* v0.3: hard non-advisory limits, GCRA QoS, quotas, RCU prefix ACLs. */
  u64 max_dirty_bytes;
@@ -1241,8 +1292,16 @@ struct dtfs_sb {
  struct dtfs_gcra gcra_write_bw;
  u64 quota_bytes;
  u64 quota_inodes;
- atomic64_t quota_used_bytes;
- atomic64_t quota_used_inodes;
+ struct dtfs_quota_index quota_files;
+ struct dtfs_quota_index quota_nodes;
+ struct mutex quota_lock;
+ u64 quota_stamp;
+ bool quota_probe_nodes;
+ struct delayed_work quota_work;
+ atomic64_t quota_probe_failed;
+ atomic64_t quota_unresolved_inodes;
+ atomic64_t quota_records;
+ atomic64_t quota_record_bytes;
  u32 acl_mode;
  u32 acl_default;
  struct mutex acl_lock;
@@ -1283,6 +1342,7 @@ struct dtfs_dedup_entry {
  u32 hash;
  u32 len;
  u32 cap;
+ u64 content_id;
  unsigned char *data;
 };
 
@@ -1348,6 +1408,8 @@ struct dtfs_inode {
  struct list_head clean_lru_node;
  bool on_clean_lru;
  bool live_inodes_registered;
+ pgoff_t mapped_scan_index;
+ pgoff_t clean_page_index;
  unsigned long last_touch_jiffies;
  /* Bumped on every content change (buffered/mmap write, truncate); rcache
   * entries carry the value from their fill and are rejected on mismatch, so
@@ -1443,6 +1505,8 @@ struct dtfs_inode {
   * once built, the mask is at least DTFS_DIR_HASH_MIN - 1. */
  struct hlist_head *dir_hash;
  u32 dir_hash_mask;
+ u64 dir_entry_cost;
+ bool dir_remote;  /* snapshot no longer fits, use server cookies until eviction */
  bool dir_snapped;
  /* G11 W1: when the snapshot was built; a shared mount trusts it only
   * within the compat TTL (another writer may change the directory), an
@@ -1468,8 +1532,6 @@ struct dtfs_inode {
  /* The drain lane currently uploads a staged batch of this inode: fresh
   * writeback frames of the inode must not overtake it (send-order rule). */
  atomic_t stage_inflight;
- /* Set by the staging drain around its own submission (bypasses the gate). */
- atomic_t stage_self;
  /* G11 W7 (thaw recovery): >0 while a BOOKKEEPING re-dirty runs (a frame
   * deferred/failed by the order gate, reclaim, stop-path redirty).  Such a
   * re-dirty carries no newer content, so it must not cancel the page's

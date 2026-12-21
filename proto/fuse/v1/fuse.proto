@@ -74,6 +74,11 @@ message ListReply {
   repeated DirEntry entries = 3;
 }
 
+// CREATE/MKDIR/MKNOD only, including MetadataBatch: mode bits 0..15
+// retain the Linux mode after umask. When bits 25..31 equal 0x2d, bits
+// 16..24 carry the requested rwx bits removed by umask. Restore them only
+// for default ACL inheritance under the same lock as inode creation.
+// See dtfs_proto_types::fuse_create_mode. Plain modes remain valid.
 message CreateOpenRequest {
   uint64 parent = 1;
   bytes name = 2;

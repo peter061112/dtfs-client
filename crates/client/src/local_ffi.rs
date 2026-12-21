@@ -1150,8 +1150,9 @@ impl LocalServerFfi {
                 } else {
                     unsafe { std::slice::from_raw_parts(raw.name_ptr, raw.name_len as usize) }
                 };
-                let name = String::from_utf8(name_bytes.to_vec())
-                    .map_err(|_| Error::new(libc::EPROTO, "non-UTF8 local list_cookie name"))?;
+                let name = dtfs_proto_types::dentry::encode(name_bytes)
+                    .map_err(|_| Error::new(libc::EPROTO, "invalid local list_cookie name"))?
+                    .into_owned();
                 let (stat, generation) = dtfs_stat_c_to_file_stat(&raw.stat);
                 entries.push(CookieEntry {
                     cookie: raw.cookie,
@@ -2672,6 +2673,22 @@ mod tests {
             upload_lease: stub_upload_lease,
             register_inval_cb: stub_register_inval_cb,
         }
+    }
+
+    #[test]
+    fn legacy_ffi_keeps_masked_owner_mode_on_create() {
+        use dtfs_proto_types::fuse_create_mode::encode;
+
+        // These v1 stubs store only the traditional low permission bits.
+        let ffi = LocalServerFfi::from_vtable(stub_vtable(stub_abi_ok), "{}").unwrap();
+        let (directory, _) = ffi.mkdir(1, b"dir", encode(0o2777, 0o027), 1, 2).unwrap();
+        assert_eq!(directory.mode & 0o7777, 0o2750);
+        let (file, _, fh, created) = ffi
+            .create_open(directory.ino, b"file", encode(0o666, 0o027), 0, 1, 2)
+            .unwrap();
+        assert!(created);
+        assert_eq!(file.mode & 0o7777, 0o640);
+        ffi.close_batch(&[fh]).unwrap();
     }
 
     #[test]

@@ -96,7 +96,7 @@ READ(9)/READ_BATCH(31) 的 `NOHEAT` 标记（2026-11-18，QA-001 B13-C5）：请
 | 10 WRITE | ino、fh、offset，payload=data | u64 written |
 | 11 SETATTR | ino、fh；payload见下 | stat |
 | 12 UNLINK / 13 RMDIR | ino=parent，payload=name | 空 |
-| 14 RENAME | ino=old parent、fh=new parent、flags；payload=u32 old_len+old_name+new_name | 空 |
+| 14 RENAME | ino=old parent、fh=new parent、flags；payload=u32 old_len+old_name+new_name | 默认空。协商后显式请求白化编号时为 be64 |
 | 15 LINK | ino=source、fh=target parent，payload=name | stat |
 | 16 SYMLINK | ino=parent；payload=u32 name_len+name+target | stat |
 | 17 READLINK | ino | target bytes |
@@ -235,6 +235,20 @@ A10-C1 写路径判别（`reports/dtfs-dev-drive-20261118/a10-c1-write-path-anal
   客户端把 `dir_context.pos` 置为 `cookie + 2`（`.`/`..` 占 0/1），`seekdir`
   回退到旧 cookie 仍语义正确。
 
+## 白化重命名与 inode 额度
+
+控制通道的 CAPS bit27 为 `DTFS_CAP_WHITEOUT_INO`。只有请求和授权掩码都含有此位时，
+客户端才能在 RENAME(14) 的 `RENAME_WHITEOUT` 上附加 flags bit30
+（`DTFS_RENAME_WANT_WHITEOUT_INO`）。请求体保持不变。成功响应返回一个 be64，
+表示源名称位置新建的白化 inode 编号。两个名称指向同一 inode 的空操作返回 0。
+未获授权或缺少白化标志时单独使用 bit30，服务端在修改目录前返回 EINVAL。
+未设置 bit30 的成功响应仍为空，零能力掩码不授予 bit27。
+
+内核服务端在命名空间写锁内检查 inode 额度并准备全部必需资源，再替换目标名称。
+若额度不足，返回 ENOSPC 并保留源和目标。新客户端先排空本地元数据日志，再发送
+一次白化 RENAME。旧服务端返回空响应时，启用 inode 额度的客户端通过 LOOKUP 核实
+白化编号。若该名称已经被另一挂载移动且无法确认，当前计费期保留一个可观测的额度。
+
 ## 追加能力：LOOKUP_OPEN(36) 与 CLONE(38)（2026-11-11，A23）
 
 两者都沿用「新 opcode + CAPS 能力位」的追加规则，控制通道 version 仍为 1；
@@ -247,19 +261,28 @@ A10-C1 写路径判别（`reports/dtfs-dev-drive-20261118/a10-c1-write-path-anal
   句柄创建沿用 OPEN(7) 的权限子集与预算法则，失败返回对应 errno 且不产生句柄。
   成功回包固定 72 字节：stat 64 字节 + `be64 fh`（与 CREATE_OPEN 的 stat+fh 前缀同形）。
 - **CLONE(38)**，CAPS bit5 `DTFS_CAP_CLONE`：整文件 reflink。请求头 `ino`/`fh`=源
-  inode+句柄，`offset`/`size`/`flags` 保留必须为 0；payload 固定 16 字节
+  inode+句柄。基础格式的 `offset`、`size`、`flags` 均为 0。payload 固定 16 字节
   `{dst_ino:be64, dst_fh:be64}`（目标 inode+句柄，均由本 mount 既有 op 先行创建）。
-  回包 payload 为空（同 RENAME(14)）。服务端为目标 inode 取得源数据树的 COW 引用
+  回包 payload 为空。服务端为目标 inode 取得源数据树的 COW 引用
   （O(1)，不做数据拷贝），并在两个 inode 锁下把目标尺寸设为克隆瞬间的源尺寸。
   目标必须为空（无数据树根），否则 `EBUSY`。当前只定义整文件克隆；范围克隆
-  （源/目标 offset+len）需新能力位扩展，不复用这三位保留字段。
+  （源/目标 offset+len）需单独协商范围语义。
+
+  客户端显式请求且同时获授 bit5 和 bit26（`DTFS_CAP_CLONE_EXPECT_SIZE`）后，
+  可发送 `flags=DTFS_CLONE_EXPECT_SIZE`（1）。`size` 填预期源 EOF，`offset`
+  填操作前预期目标 EOF，数值均可为 0。服务端以同一对 inode 锁核对这两个
+  字节数并发布克隆结果。任一不符，立即返回 `EAGAIN`，保留两侧内容与缓冲。
+  成功回包仍为空。空数据树的稀疏目标可以有非零 EOF，既有目标数据树检查继续生效。
+  启用挂载逻辑额度时，客户端要求 bit26 并按这次已提交的 EOF 差值结算；旧对端的
+  强制 reflink 返回 `EOPNOTSUPP`，普通拷贝仍可逐段计费写入。
 
   **CLONE errno 契约（2026-11-12 补全；wire 结构不变）**
 
   | errno | 触发条件 |
   | --- | --- |
   | `EBADF` | 源或目标句柄不属于本 mount、与头部/inode 不匹配；或目标句柄非可写打开（`(open_flags & O_ACCMODE) == O_RDONLY`，与 WRITE(10) 同一规则；O_WRONLY/O_RDWR 合法） |
-  | `EINVAL` | `offset`/`size`/`flags` 保留位非 0；`payload_len != 16`；`src_ino` 或 `dst_ino` 为 0；自克隆（`src_ino == dst_ino`）；源或目标 inode 的 kind 非普通文件 |
+  | `EINVAL` | 基础格式携带非零 offset/size，或标志未知、未协商；`payload_len != 16`；`src_ino` 或 `dst_ino` 为 0；自克隆（`src_ino == dst_ino`）；源或目标 inode 的 kind 非普通文件 |
+  | `EAGAIN` | 已协商的源或目标 EOF 与上锁后的实际值不符，两侧状态保持原值 |
   | `EBUSY` | 目标 inode 已持有数据（非空目标）。CLONE 只克隆进空目标；FICLONE 的"源替换目标"语义由客户端以 `EBUSY` 上抛，禁止在客户端本地截断目标绕过 |
   | `ENOENT` | 两个句柄均通过校验后，服务端按 ino 取 inode 时对象已被并发 unlink/reap |
   | `EOPNOTSUPP` | **客户端侧**：CAPS(34) 未授予 bit5 时对 FICLONE 直接返回，不发送 CLONE；`cp --reflink=always` 报错、`--reflink=auto` 退回整拷。该判定**先于**空源处理，空源 FICLONE 同样受能力门控 |
@@ -268,7 +291,7 @@ A10-C1 写路径判别（`reports/dtfs-dev-drive-20261118/a10-c1-write-path-anal
   - **空源语义**：FICLONE 的 `len=0` 表示"到 EOF"，空源得到 `len == size == 0`
     时仍必须发送 CLONE——空目标上成功（保持 0 字节），非空目标上 `EBUSY`。
     客户端不得把空源当作不发送 CLONE 的本地 no-op（能力门与目标语义都会丢失）。
-  - **客户端尺寸权威（2026-11-12，评审后收紧）**：CLONE 回包不带尺寸。客户端
+  - **基础格式的客户端尺寸权威（2026-11-12，评审后收紧）**：CLONE 回包不带尺寸。客户端
     在成功后**总是**以 GETATTR(2)（flags=1）读取目标服务端尺寸并按该值**逐字
     采用**（不经过"保留较大本地尺寸"的陈旧回包规则）。调用前快照不再作为正常
     路径的尺寸来源，因此并发 append/truncate（含 append 后又截断、比较最终

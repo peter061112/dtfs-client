@@ -1,11 +1,15 @@
 //! Prometheus metrics for the native Linux 6.0+ FUSE v2 engine.
 
 use super::abi::{opcode_name, NegotiatedCaps, FUSE_OPCODE_MAX};
+use super::meta_cache::MetaCache;
+use std::sync::{Arc, RwLock, Weak};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Lock-free atomic metrics exported by the FUSE v2 engine.
+/// Atomic hot-path counters with fixed-cost metadata shard snapshots on scrape.
 pub struct FuseV2Metrics {
+    cache: RwLock<Weak<MetaCache>>,
+    pub(super) positive_lease: std::sync::OnceLock<Weak<super::positive_lease::PositiveLease>>,
     op_count: [AtomicU64; FUSE_OPCODE_MAX],
     op_errors: [AtomicU64; FUSE_OPCODE_MAX],
     op_latency_ns: [AtomicU64; FUSE_OPCODE_MAX],
@@ -22,6 +26,28 @@ pub struct FuseV2Metrics {
     pub fuse_max_pages: AtomicU64,
     pub fuse_max_background: AtomicU64,
     pub fuse_cloned_queues: AtomicU64,
+    pub dev_fuse_uring_workers: AtomicU64,
+    pub dev_fuse_blocking_workers: AtomicU64,
+    pub reader_poll_active: AtomicU64,
+    /// One attempt per admitted burst of zero-timeout polls, not per syscall.
+    pub reader_poll_attempts_total: AtomicU64,
+    pub reader_poll_ready_total: AtomicU64,
+    pub reader_poll_budget_skips_total: AtomicU64,
+    pub reader_poll_elapsed_ns_total: AtomicU64,
+    pub request_inflight_limit: AtomicU64,
+    pub request_full_frame_limit: AtomicU64,
+    pub request_foreground_bytes_limit: AtomicU64,
+    pub request_foreground_peak: AtomicU64,
+    pub request_foreground_bytes_peak: AtomicU64,
+    pub request_readdirplus_max_size: AtomicU64,
+    pub request_writeback_reserve: AtomicU64,
+    pub request_cleanup_limit: AtomicU64,
+    pub request_admission_rejects_total: AtomicU64,
+    pub request_task_rejects_total: AtomicU64,
+    pub request_byte_rejects_total: AtomicU64,
+    pub request_readdirplus_rejects_total: AtomicU64,
+    pub request_readdirplus_discounted_total: AtomicU64,
+    pub request_cleanup_inline_total: AtomicU64,
 
     // Passthrough (Linux 6.9+)
     pub passthrough_opens: AtomicU64,
@@ -46,7 +72,13 @@ pub struct FuseV2Metrics {
     pub notify_inval_total: AtomicU64,
     pub notify_inval_errors: AtomicU64,
     pub notify_inval_dropped: AtomicU64,
+    pub notify_queue_full_total: AtomicU64,
+    pub notify_queue_peak: AtomicU64,
+    pub proactive_reclaim_deferred_total: AtomicU64,
+    pub proactive_reclaim_scans_total: AtomicU64,
     pub proactive_dentry_expires: AtomicU64,
+    pub proactive_confirmed: AtomicU64,
+    pub proactive_unconfirmed: AtomicU64,
 
     // Adaptive cross-client coherence (/api/v1/coherence/*)
     pub coherence_stream_connected: AtomicU64,
@@ -88,6 +120,7 @@ pub struct FuseV2Metrics {
     pub edquot_sync_barriers_total: AtomicU64,
     pub rss_soft_events_total: AtomicU64,
     pub rss_hard_events_total: AtomicU64,
+    pub rss_lookup_rejects_total: AtomicU64,
 }
 
 impl Default for FuseV2Metrics {
@@ -96,9 +129,26 @@ impl Default for FuseV2Metrics {
     }
 }
 
+pub(super) struct LiveReader<'a>(&'a AtomicU64);
+
+impl<'a> LiveReader<'a> {
+    pub(super) fn enter(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for LiveReader<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl FuseV2Metrics {
     pub fn new() -> Self {
         Self {
+            cache: RwLock::new(Weak::new()),
+            positive_lease: std::sync::OnceLock::new(),
             op_count: std::array::from_fn(|_| AtomicU64::new(0)),
             op_errors: std::array::from_fn(|_| AtomicU64::new(0)),
             op_latency_ns: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -113,6 +163,27 @@ impl FuseV2Metrics {
             fuse_max_pages: AtomicU64::new(0),
             fuse_max_background: AtomicU64::new(0),
             fuse_cloned_queues: AtomicU64::new(0),
+            dev_fuse_uring_workers: AtomicU64::new(0),
+            dev_fuse_blocking_workers: AtomicU64::new(0),
+            reader_poll_active: AtomicU64::new(0),
+            reader_poll_attempts_total: AtomicU64::new(0),
+            reader_poll_ready_total: AtomicU64::new(0),
+            reader_poll_budget_skips_total: AtomicU64::new(0),
+            reader_poll_elapsed_ns_total: AtomicU64::new(0),
+            request_inflight_limit: AtomicU64::new(0),
+            request_full_frame_limit: AtomicU64::new(0),
+            request_foreground_bytes_limit: AtomicU64::new(0),
+            request_foreground_peak: AtomicU64::new(0),
+            request_foreground_bytes_peak: AtomicU64::new(0),
+            request_readdirplus_max_size: AtomicU64::new(0),
+            request_writeback_reserve: AtomicU64::new(0),
+            request_cleanup_limit: AtomicU64::new(0),
+            request_admission_rejects_total: AtomicU64::new(0),
+            request_task_rejects_total: AtomicU64::new(0),
+            request_byte_rejects_total: AtomicU64::new(0),
+            request_readdirplus_rejects_total: AtomicU64::new(0),
+            request_readdirplus_discounted_total: AtomicU64::new(0),
+            request_cleanup_inline_total: AtomicU64::new(0),
             passthrough_opens: AtomicU64::new(0),
             passthrough_closes: AtomicU64::new(0),
             passthrough_open_errors: AtomicU64::new(0),
@@ -129,7 +200,13 @@ impl FuseV2Metrics {
             notify_inval_total: AtomicU64::new(0),
             notify_inval_errors: AtomicU64::new(0),
             notify_inval_dropped: AtomicU64::new(0),
+            notify_queue_full_total: AtomicU64::new(0),
+            notify_queue_peak: AtomicU64::new(0),
+            proactive_reclaim_deferred_total: AtomicU64::new(0),
+            proactive_reclaim_scans_total: AtomicU64::new(0),
             proactive_dentry_expires: AtomicU64::new(0),
+            proactive_confirmed: AtomicU64::new(0),
+            proactive_unconfirmed: AtomicU64::new(0),
             coherence_stream_connected: AtomicU64::new(0),
             coherence_lease_epoch: AtomicU64::new(0),
             coherence_mode_shared: AtomicU64::new(0),
@@ -161,6 +238,7 @@ impl FuseV2Metrics {
             edquot_sync_barriers_total: AtomicU64::new(0),
             rss_soft_events_total: AtomicU64::new(0),
             rss_hard_events_total: AtomicU64::new(0),
+            rss_lookup_rejects_total: AtomicU64::new(0),
         }
     }
 
@@ -227,9 +305,18 @@ impl FuseV2Metrics {
             .store(cloned_queues as u64, Ordering::Relaxed);
     }
 
+    pub(super) fn attach_cache(&self, cache: &Arc<MetaCache>) {
+        *self.cache.write().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(cache);
+    }
+
     /// Render all FUSE v2 metrics in Prometheus text exposition format.
     pub fn render_prometheus(&self) -> String {
+        let cache = self.cache.read().unwrap_or_else(|p| p.into_inner()).upgrade();
+        let snapshot = cache.map(|cache| cache.snapshot());
         let mut out = String::with_capacity(4096);
+        if let Some(lease) = self.positive_lease.get().and_then(Weak::upgrade) {
+            lease.write_metrics(&mut out);
+        }
 
         let _ = writeln!(
             out,
@@ -282,7 +369,15 @@ impl FuseV2Metrics {
             }
         }
 
-        let gauges: [(&str, &AtomicU64); 30] = [
+        let gauges = [
+            ("dtfs_fuse_request_inflight_limit", &self.request_inflight_limit),
+            ("dtfs_fuse_request_full_frame_limit", &self.request_full_frame_limit),
+            ("dtfs_fuse_request_foreground_bytes_limit", &self.request_foreground_bytes_limit),
+            ("dtfs_fuse_request_foreground_peak", &self.request_foreground_peak),
+            ("dtfs_fuse_request_foreground_bytes_peak", &self.request_foreground_bytes_peak),
+            ("dtfs_fuse_request_readdirplus_max_size", &self.request_readdirplus_max_size),
+            ("dtfs_fuse_request_writeback_reserve", &self.request_writeback_reserve),
+            ("dtfs_fuse_request_cleanup_limit", &self.request_cleanup_limit),
             ("dtfs_fuse_kernel_minor", &self.fuse_kernel_minor),
             ("dtfs_fuse_negotiated_minor", &self.fuse_negotiated_minor),
             ("dtfs_fuse_cap_writeback", &self.fuse_cap_writeback),
@@ -294,6 +389,10 @@ impl FuseV2Metrics {
             ("dtfs_fuse_max_pages", &self.fuse_max_pages),
             ("dtfs_fuse_max_background", &self.fuse_max_background),
             ("dtfs_fuse_cloned_queues", &self.fuse_cloned_queues),
+            ("dtfs_fuse_dev_uring_workers", &self.dev_fuse_uring_workers),
+            ("dtfs_fuse_dev_blocking_workers", &self.dev_fuse_blocking_workers),
+            ("dtfs_fuse_reader_poll_active", &self.reader_poll_active),
+            ("dtfs_fuse_notify_queue_peak", &self.notify_queue_peak),
             ("dtfs_fuse_passthrough_active", &self.passthrough_active),
             (
                 "dtfs_fuse_coherence_stream_connected",
@@ -330,11 +429,66 @@ impl FuseV2Metrics {
             ("dtfs_fuse_auth_revoked", &self.auth_revoked),
         ];
         for (name, atom) in gauges {
-            let _ = writeln!(out, "# TYPE {} gauge", name);
-            let _ = writeln!(out, "{} {}", name, atom.load(Ordering::Relaxed));
+            let value = match (name, &snapshot) {
+                ("dtfs_fuse_meta_cache_inodes", Some(s)) => s.inodes,
+                ("dtfs_fuse_meta_cache_pinned_inodes", Some(s)) => s.pinned,
+                ("dtfs_fuse_meta_cache_cold_inodes", Some(s)) => s.cold,
+                ("dtfs_fuse_meta_cache_complete_dirs", Some(s)) => s.complete_dirs,
+                ("dtfs_fuse_meta_cache_dir_entries", Some(s)) => s.positive_names,
+                _ => atom.load(Ordering::Relaxed),
+            };
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            let _ = writeln!(out, "{name} {value}");
+        }
+        if let Some(s) = snapshot {
+            for (name, value) in [
+                ("positive_names", s.positive_names),
+                ("retained_inodes", s.forgotten_resident),
+                ("retained_dirs", s.forgotten_dirs),
+                ("negative_names", s.negative_names),
+                ("unpinned_inodes", s.inodes.saturating_sub(s.pinned)),
+            ] {
+                let _ = writeln!(out, "# TYPE dtfs_fuse_meta_cache_{name} gauge");
+                let _ = writeln!(out, "dtfs_fuse_meta_cache_{name} {value}");
+            }
+            for (name, value) in [
+                ("inode_evictions", s.evicted_inodes),
+                ("final_forgets", s.final_forgets),
+                ("forget_retained", s.retained_total),
+                ("forget_repinned", s.repinned_total),
+                ("forget_evictions", s.forgotten_evictions),
+                ("list_pressure_admitted", s.list_pressure_admitted),
+                ("list_pressure_evictions", s.list_pressure_evictions),
+                ("list_pressure_skipped", s.list_pressure_skipped),
+                ("list_pressure_readbacks", s.list_pressure_readbacks),
+                ("name_evictions", s.evicted_names),
+                ("transferred_name_slots", s.transferred_name_slots),
+                ("inode_invalidations", s.invalidated_inodes),
+                ("name_invalidations", s.invalidated_names),
+                ("maintenance_inspected", s.maintenance_inspected),
+                ("reclaim_inspected", s.reclaim_inspected),
+                ("fresh_attr_hits", s.attr_hits),
+                ("fresh_attr_misses", s.attr_misses),
+                ("fresh_name_hits", s.name_hits),
+                ("fresh_negative_hits", s.negative_hits),
+                ("fresh_name_misses", s.name_misses),
+            ] {
+                let _ = writeln!(out, "# TYPE dtfs_fuse_meta_cache_{name}_total counter");
+                let _ = writeln!(out, "dtfs_fuse_meta_cache_{name}_total {value}");
+            }
         }
 
-        let counters: [(&str, &AtomicU64); 29] = [
+        let counters = [
+            ("dtfs_fuse_reader_poll_attempts_total", &self.reader_poll_attempts_total),
+            ("dtfs_fuse_reader_poll_ready_total", &self.reader_poll_ready_total),
+            ("dtfs_fuse_reader_poll_budget_skips_total", &self.reader_poll_budget_skips_total),
+            ("dtfs_fuse_reader_poll_elapsed_ns_total", &self.reader_poll_elapsed_ns_total),
+            ("dtfs_fuse_request_admission_rejects_total", &self.request_admission_rejects_total),
+            ("dtfs_fuse_request_task_rejects_total", &self.request_task_rejects_total),
+            ("dtfs_fuse_request_byte_rejects_total", &self.request_byte_rejects_total),
+            ("dtfs_fuse_request_readdirplus_rejects_total", &self.request_readdirplus_rejects_total),
+            ("dtfs_fuse_request_readdirplus_discounted_total", &self.request_readdirplus_discounted_total),
+            ("dtfs_fuse_request_cleanup_inline_total", &self.request_cleanup_inline_total),
             ("dtfs_fuse_passthrough_opens_total", &self.passthrough_opens),
             ("dtfs_fuse_passthrough_closes_total", &self.passthrough_closes),
             (
@@ -356,6 +510,11 @@ impl FuseV2Metrics {
             ("dtfs_fuse_notify_inval_total", &self.notify_inval_total),
             ("dtfs_fuse_notify_inval_errors_total", &self.notify_inval_errors),
             ("dtfs_fuse_notify_inval_dropped_total", &self.notify_inval_dropped),
+            ("dtfs_fuse_notify_queue_full_total", &self.notify_queue_full_total),
+            ("dtfs_fuse_proactive_reclaim_deferred_total", &self.proactive_reclaim_deferred_total),
+            ("dtfs_fuse_proactive_reclaim_scans_total", &self.proactive_reclaim_scans_total),
+            ("dtfs_fuse_proactive_confirmed_total", &self.proactive_confirmed),
+            ("dtfs_fuse_proactive_unconfirmed_total", &self.proactive_unconfirmed),
             (
                 "dtfs_fuse_proactive_dentry_expires_total",
                 &self.proactive_dentry_expires,
@@ -388,6 +547,7 @@ impl FuseV2Metrics {
             ),
             ("dtfs_fuse_rss_soft_events_total", &self.rss_soft_events_total),
             ("dtfs_fuse_rss_hard_events_total", &self.rss_hard_events_total),
+            ("dtfs_fuse_rss_lookup_rejects_total", &self.rss_lookup_rejects_total),
         ];
         for (name, atom) in counters {
             let _ = writeln!(out, "# TYPE {} counter", name);
@@ -419,5 +579,17 @@ mod tests {
         assert!(text.contains("dtfs_fuse_v2_op_errors_total{op=\"read\"} 1"));
         assert!(text.contains("dtfs_fuse_splice_write_bytes_total 65536"));
         assert!(text.contains("dtfs_fuse_xattr_sha256_zero_bos_hits_total 3"));
+        let blocking = LiveReader::enter(&m.dev_fuse_blocking_workers);
+        let uring = LiveReader::enter(&m.dev_fuse_uring_workers);
+        let other_uring = LiveReader::enter(&m.dev_fuse_uring_workers);
+        let mixed = m.render_prometheus();
+        assert!(mixed.contains("dtfs_fuse_dev_blocking_workers 1\n"));
+        assert!(mixed.contains("dtfs_fuse_dev_uring_workers 2\n"));
+        drop((blocking, uring));
+        let remaining = m.render_prometheus();
+        assert!(remaining.contains("dtfs_fuse_dev_blocking_workers 0\n"));
+        assert!(remaining.contains("dtfs_fuse_dev_uring_workers 1\n"));
+        drop(other_uring);
+        assert!(m.render_prometheus().contains("dtfs_fuse_dev_uring_workers 0\n"));
     }
 }

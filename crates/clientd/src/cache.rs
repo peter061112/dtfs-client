@@ -8,7 +8,7 @@ use std::{
     ffi::CString,
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -16,7 +16,7 @@ use std::{
     },
     time::{Duration, Instant, UNIX_EPOCH},
 };
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 /// Filesystem free/total byte snapshot obtained via `statvfs(2)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +300,179 @@ impl RamLruState {
         self.order.clear();
         self.used_bytes = 0;
     }
+}
+
+/// Pin a cache directory while enumerating or removing its files. A bucket
+/// symlink must never redirect startup cleanup outside the private CAS.
+struct CasDirectory {
+    #[cfg(target_os = "linux")]
+    _directory: fs::File,
+    path: PathBuf,
+}
+
+impl CasDirectory {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            Ok(Self {
+                path: PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd())),
+                _directory: file,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop(file);
+            Ok(Self { path: path.to_owned() })
+        }
+    }
+}
+
+fn cas_temporary(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(".tmp-cas-").or_else(|| name.strip_prefix(".evict.")) else {
+        return false;
+    };
+    let Some((pid, seq)) = suffix.split_once('-') else {
+        return false;
+    };
+    pid.bytes().all(|b| b.is_ascii_digit()) && pid.parse::<u32>().is_ok()
+        && seq.bytes().all(|b| b.is_ascii_digit()) && seq.parse::<u64>().is_ok()
+}
+
+struct StartupEntry {
+    hash: [u8; 32],
+    size: u64,
+    dev: u64,
+    ino: u64,
+}
+
+impl StartupEntry {
+    fn discard(&self, root: &CasDirectory, current: &CasDirectory, prefix: u8) {
+        let file = key_to_digest_hex_buf(&self.hash);
+        let name = std::str::from_utf8(&file).expect("hex");
+        let other;
+        let bucket = if self.hash[0] == prefix {
+            current
+        } else {
+            let Ok(dir) = CasDirectory::open(&root.path.join(&name[..2])) else { return };
+            other = dir;
+            &other
+        };
+        let path = bucket.path.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_file() && (meta.dev(), meta.ino()) == (self.dev, self.ino) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// The same newest suffix as stable oldest-first LRU replay, without a
+/// directory-sized sort or deletion lists. Zero-byte objects still consume
+/// one slot. No allocation is made based on a user-provided limit.
+#[derive(Default)]
+struct StartupIndex {
+    by_age: BTreeMap<(u128, u64), StartupEntry>,
+    bytes: u128,
+    serial: u64,
+    discarded_through: Option<(u128, u64)>,
+}
+
+impl StartupIndex {
+    fn consider(
+        &mut self,
+        mtime: u128,
+        entry: StartupEntry,
+        max_files: usize,
+        max_bytes: u64,
+        mut discard: impl FnMut(StartupEntry),
+    ) {
+        // Oversized objects were never eligible for admission and cannot
+        // evict an otherwise valid candidate, irrespective of their age.
+        if max_files == 0 || max_bytes == 0 || entry.size > max_bytes {
+            discard(entry);
+            return;
+        }
+        let age = (mtime, self.serial);
+        self.serial += 1;
+        if self.discarded_through.is_some_and(|cutoff| age <= cutoff) {
+            discard(entry);
+            return;
+        }
+        self.bytes += entry.size as u128;
+        self.by_age.insert(age, entry);
+        while self.by_age.len() > max_files || self.bytes > max_bytes as u128 {
+            let (cutoff, victim) = self.by_age.pop_first().expect("nonempty over-budget index");
+            self.bytes -= victim.size as u128;
+            // A later-enumerated older small file cannot fill a gap left by
+            // a newer, already-evicted large file in oldest-first replay.
+            self.discarded_through = Some(cutoff);
+            discard(victim);
+        }
+    }
+
+    fn finish(self, max_files: usize) -> DiskIndexState {
+        let mut disk = DiskIndexState::with_max_files(max_files);
+        for entry in self.by_age.into_values() {
+            let seq = disk.next_seq;
+            disk.next_seq += 1;
+            let key = DigestKey::Sha256(entry.hash);
+            disk.entries.insert(key.clone(), (entry.size, seq));
+            disk.order.insert(seq, key);
+        }
+        disk.used_bytes = self.bytes as u64;
+        disk
+    }
+}
+
+fn recover_cas(cas_dir: &Path, max_files: usize, max_bytes: u64) -> Result<DiskIndexState> {
+    match fs::create_dir(cas_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    let root = CasDirectory::open(cas_dir)?;
+    let mut index = StartupIndex::default();
+    for sub in fs::read_dir(&root.path)?.flatten() {
+        let name = sub.file_name();
+        let Some(prefix) = name.to_str() else { continue };
+        if prefix.len() != 2 || !prefix.bytes().all(|b| hex_nibble_lower(b).is_some()) {
+            continue;
+        }
+        let Ok(bucket) = CasDirectory::open(&sub.path()) else { continue };
+        let Ok(files) = fs::read_dir(&bucket.path) else { continue };
+        let byte = u8::from_str_radix(prefix, 16).expect("two hex digits");
+        for f in files.flatten() {
+            let name = f.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Ok(meta) = f.metadata() else { continue };
+            // DirEntry::metadata, unlike fs::metadata, never follows links.
+            if !meta.is_file() {
+                continue;
+            }
+            if cas_temporary(name) {
+                let _ = fs::remove_file(f.path());
+                continue;
+            }
+            let Some(hash) = digest_hex_to_key(name) else { continue };
+            if hash[0] != byte {
+                continue;
+            }
+            let mtime = meta.modified().ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos()).unwrap_or(0);
+            let entry = StartupEntry { hash, size: meta.len(), dev: meta.dev(), ino: meta.ino() };
+            index.consider(mtime, entry, max_files, max_bytes, |victim| {
+                victim.discard(&root, &bucket, byte);
+            });
+        }
+    }
+    Ok(index.finish(max_files))
 }
 
 struct DiskIndexState {
@@ -620,11 +793,19 @@ impl Drop for DiskFlightLeader {
     }
 }
 
+fn min_clean_entry_bytes(value: Option<&str>) -> u64 {
+    value.map(str::trim)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
 pub struct CacheManager {
     cas_dir: PathBuf,
     base_ram_max_bytes: u64,
     ram_max_bytes: AtomicU64,
     disk_max_bytes: u64,
+    disk_min_entry_bytes: u64,
     disk_max_files: AtomicUsize,
     disk_min_free_bytes: AtomicU64,
     disk_max_percent: AtomicU64,
@@ -684,74 +865,38 @@ impl CacheManager {
         durable_lru_max_digests: usize,
         metrics: Arc<Metrics>,
     ) -> Result<Arc<Self>> {
+        let minimum = std::env::var("DTFS_DISK_CACHE_MIN_ENTRY_BYTES").ok();
+        Self::open_with_disk_policy(
+            cache_dir,
+            ram_max_bytes,
+            disk_max_bytes,
+            disk_max_files,
+            durable_lru_max_digests,
+            min_clean_entry_bytes(minimum.as_deref()),
+            metrics,
+        )
+    }
+
+    fn open_with_disk_policy(
+        cache_dir: &Path,
+        ram_max_bytes: u64,
+        disk_max_bytes: u64,
+        disk_max_files: usize,
+        durable_lru_max_digests: usize,
+        disk_min_entry_bytes: u64,
+        metrics: Arc<Metrics>,
+    ) -> Result<Arc<Self>> {
+        fs::create_dir_all(cache_dir)?;
         let cas_dir = cache_dir.join("cas");
-        fs::create_dir_all(&cas_dir)?;
-
-        let mut disk_state = DiskIndexState::with_max_files(disk_max_files);
-        let mut found: Vec<(u128, DigestKey, u64)> = Vec::new();
-        let mut to_delete: Vec<PathBuf> = Vec::new();
-
-        if let Ok(entries) = fs::read_dir(&cas_dir) {
-            for sub in entries.flatten() {
-                let sub_path = sub.path();
-                if !sub_path.is_dir() {
-                    continue;
-                }
-                let Some(sub_name) = sub_path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if sub_name.len() != 2 || !sub_name.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    continue;
-                }
-                if let Ok(files) = fs::read_dir(&sub_path) {
-                    for f in files.flatten() {
-                        let fp = f.path();
-                        let Some(fname) = fp.file_name().and_then(|s| s.to_str()) else {
-                            continue;
-                        };
-                        if fname.starts_with(".tmp-") || fname.starts_with(".evict.") {
-                            to_delete.push(fp);
-                            continue;
-                        }
-                        if !is_valid_digest(fname) || !fname.starts_with(sub_name) {
-                            continue;
-                        }
-                        if let Ok(meta) = f.metadata() {
-                            if meta.is_file() {
-                                let mtime = meta
-                                    .modified()
-                                    .ok()
-                                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                    .map(|d| d.as_nanos())
-                                    .unwrap_or(0);
-                                found.push((mtime, DigestKey::from_digest(fname), meta.len()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for stray in to_delete {
-            let _ = fs::remove_file(stray);
-        }
-        // Oldest first so eviction drops stale entries cleanly.
-        found.sort_by_key(|(mtime, _, _)| *mtime);
-        let mut evict_startup = Vec::new();
-        for (_, digest, size) in found {
-            if disk_max_bytes == 0 || disk_max_files == 0 || size > disk_max_bytes {
-                evict_startup.push(digest);
-                continue;
-            }
-            let (ev, _) = disk_state.insert(digest, size, disk_max_bytes);
-            evict_startup.extend(ev);
-        }
-        for d in evict_startup {
-            let _ = fs::remove_file(cas_path_key(&cas_dir, &d));
-        }
+        let disk_state = {
+            let parent = CasDirectory::open(cache_dir)?;
+            recover_cas(&parent.path.join("cas"), disk_max_files, disk_max_bytes)?
+        };
 
         metrics
             .disk_cache_bytes
             .store(disk_state.used_bytes, Ordering::Relaxed);
+        metrics.disk_cache_min_entry_bytes.store(disk_min_entry_bytes, Ordering::Relaxed);
         metrics.ram_cache_bytes.store(0, Ordering::Relaxed);
         metrics.known_durable_digests.store(0, Ordering::Relaxed);
 
@@ -760,6 +905,7 @@ impl CacheManager {
             base_ram_max_bytes: ram_max_bytes,
             ram_max_bytes: AtomicU64::new(ram_max_bytes),
             disk_max_bytes,
+            disk_min_entry_bytes,
             disk_max_files: AtomicUsize::new(disk_max_files),
             disk_min_free_bytes: AtomicU64::new(0),
             disk_max_percent: AtomicU64::new(100),
@@ -1201,45 +1347,62 @@ impl CacheManager {
         self.metrics.ram_cache_bytes.store(used, Ordering::Relaxed);
     }
 
-    /// Populate RAM Read LRU synchronously and persist to NVMe CAS synchronously (async awaited).
-    pub async fn put_ram_and_disk(self: &Arc<Self>, digest: String, data: Arc<Vec<u8>>) {
-        if !is_valid_digest(&digest) {
-            return;
+    /// Warm RAM and touch existing CAS entries regardless of the minimum.
+    /// Filter only new clean entries, before waiting or scheduling disk I/O.
+    fn warm_ram_and_admit_disk(&self, digest: &str, data: &Arc<Vec<u8>>) -> Option<u64> {
+        if !is_valid_digest(digest) {
+            return None;
         }
         let epoch_at_start = self.drop_epoch.load(Ordering::Acquire);
-        self.put_ram(digest.clone(), Arc::clone(&data));
-        self.put_disk_with_epoch(digest, data, epoch_at_start).await;
+        let key = DigestKey::from_digest(digest);
+        self.put_ram_key(key.clone(), Arc::clone(data));
+        let len = data.len() as u64;
+        if self.disk_max_bytes == 0
+            || self.disk_max_files.load(Ordering::Relaxed) == 0
+            || len > self.disk_max_bytes
+            || self.drop_epoch.load(Ordering::Acquire) != epoch_at_start
+        {
+            return None;
+        }
+        if self.disk.lock().unwrap_or_else(|e| e.into_inner()).touch(&key) {
+            return None;
+        }
+        if len < self.disk_min_entry_bytes {
+            self.metrics.cas_skipped_small_total.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(epoch_at_start)
+    }
+
+    /// Populate RAM and await the disk write for admitted clean entries.
+    pub async fn put_ram_and_disk(self: &Arc<Self>, digest: String, data: Arc<Vec<u8>>) {
+        let Some(epoch_at_start) = self.warm_ram_and_admit_disk(&digest, &data) else {
+            return;
+        };
+        let Ok(permit) = self.disk_write_sem.clone().acquire_owned().await else {
+            return;
+        };
+        self.put_disk_already_permitted(digest, data, epoch_at_start, permit)
+            .await;
     }
 
     /// Populate RAM Read LRU immediately and best-effort persist to NVMe CAS without
     /// queueing unbounded tasks or pinning RAM when local disk I/O is saturated.
     pub fn put_ram_and_try_spawn_disk(self: &Arc<Self>, digest: String, data: Arc<Vec<u8>>) {
-        if !is_valid_digest(&digest) {
+        let Some(epoch_at_start) = self.warm_ram_and_admit_disk(&digest, &data) else {
             return;
-        }
-        let key = DigestKey::from_digest(&digest);
-        let epoch_at_start = self.drop_epoch.load(Ordering::Acquire);
-        self.put_ram_key(key.clone(), Arc::clone(&data));
-        if self.disk_max_bytes == 0
-            || self.disk_max_files.load(Ordering::Relaxed) == 0
-            || data.len() as u64 > self.disk_max_bytes
-        {
-            return;
-        }
-        // Fast skip if already indexed on disk.
-        {
-            let mut guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.touch(&key) {
+        };
+        let permit = match self.disk_write_sem.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::NoPermits) => {
+                self.metrics.cas_skipped_saturated_total.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-        }
-        let Ok(permit) = self.disk_write_sem.clone().try_acquire_owned() else {
-            return;
+            Err(TryAcquireError::Closed) => return,
         };
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let _permit = permit;
-            this.put_disk_already_permitted(digest, data, epoch_at_start)
+            this.put_disk_already_permitted(digest, data, epoch_at_start, permit)
                 .await;
         });
     }
@@ -1249,6 +1412,7 @@ impl CacheManager {
         digest: String,
         data: Arc<Vec<u8>>,
         epoch_at_start: u64,
+        permit: OwnedSemaphorePermit,
     ) {
         if self.drop_epoch.load(Ordering::Acquire) != epoch_at_start {
             return;
@@ -1259,41 +1423,19 @@ impl CacheManager {
         };
         let bucket_byte = u8::from_str_radix(&digest[0..2], 16).unwrap_or(0);
         let need_mkdir = !self.bucket_dirs_ready[bucket_byte as usize].load(Ordering::Relaxed);
-        let target_path = cas_path(&self.cas_dir, &digest);
-        let data_clone = Arc::clone(&data);
-        let write_ok = tokio::task::spawn_blocking(move || -> bool {
-            let Some(parent) = target_path.parent() else {
-                return false;
-            };
-            if need_mkdir || !parent.is_dir() {
-                if fs::create_dir_all(parent).is_err() {
-                    return false;
-                }
-            }
-            let tmp = parent.join(format!(
-                ".tmp-cas-{}-{}",
-                std::process::id(),
-                CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let ok = (|| -> std::io::Result<()> {
-                let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-                f.write_all(&data_clone)?;
-                fs::rename(&tmp, &target_path)?;
-                Ok(())
-            })()
-            .is_ok();
-            if !ok {
-                let _ = fs::remove_file(&tmp);
-            }
-            ok
-        })
-        .await
-        .unwrap_or(false);
-        if !write_ok {
-            return;
-        }
-        self.bucket_dirs_ready[bucket_byte as usize].store(true, Ordering::Relaxed);
+        let cas_dir = self.cas_dir.clone();
         let key = DigestKey::from_digest(&digest);
+        // A cancelled future does not cancel a running blocking task. Keep
+        // its permit with the payload until the actual disk operation exits.
+        let write = tokio::task::spawn_blocking(move || {
+            let result = write_cas_file(&cas_dir, &digest, &data, need_mkdir);
+            (permit, result)
+        }).await;
+        let Ok((permit, Ok(()))) = write else {
+            return;
+        };
+        self.bucket_dirs_ready[bucket_byte as usize].store(true, Ordering::Relaxed);
+        // Drop fence and tombstone rename share the index mutex with insert.
         let (tombstones, used_opt) = {
             let mut guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
             if self.drop_epoch.load(Ordering::Acquire) != epoch_at_start {
@@ -1314,6 +1456,7 @@ impl CacheManager {
         }
         if !tombstones.is_empty() {
             let _ = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 for tomb in tombstones {
                     let _ = fs::remove_file(tomb);
                 }
@@ -1324,115 +1467,7 @@ impl CacheManager {
 
     /// Populate RAM Read LRU immediately and fire-and-forget NVMe CAS persistence under bounded concurrency.
     pub fn put_ram_and_spawn_disk(self: &Arc<Self>, digest: String, data: Arc<Vec<u8>>) {
-        if !is_valid_digest(&digest) {
-            return;
-        }
-        let epoch_at_start = self.drop_epoch.load(Ordering::Acquire);
-        self.put_ram(digest.clone(), Arc::clone(&data));
-        if self.disk_max_bytes == 0
-            || self.disk_max_files.load(Ordering::Relaxed) == 0
-            || data.len() as u64 > self.disk_max_bytes
-        {
-            return;
-        }
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            this.put_disk_with_epoch(digest, data, epoch_at_start).await;
-        });
-    }
-
-    async fn put_disk_with_epoch(&self, digest: String, data: Arc<Vec<u8>>, epoch_at_start: u64) {
-        if self.disk_max_bytes == 0
-            || self.disk_max_files.load(Ordering::Relaxed) == 0
-            || !is_valid_digest(&digest)
-            || data.len() as u64 > self.disk_max_bytes
-            || self.drop_epoch.load(Ordering::Acquire) != epoch_at_start
-        {
-            return;
-        }
-        let key = DigestKey::from_digest(&digest);
-        // Fast skip if already indexed on disk.
-        {
-            let mut guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.touch(&key) {
-                return;
-            }
-        }
-        let Ok(_permit) = self.disk_write_sem.clone().acquire_owned().await else {
-            return;
-        };
-        if self.drop_epoch.load(Ordering::Acquire) != epoch_at_start {
-            return;
-        }
-        let len = data.len() as u64;
-        let Some(eff_disk_max) = self.ensure_cas_space_or_skip(len).await else {
-            return;
-        };
-        let bucket_byte = u8::from_str_radix(&digest[0..2], 16).unwrap_or(0);
-        let need_mkdir = !self.bucket_dirs_ready[bucket_byte as usize].load(Ordering::Relaxed);
-        let target_path = cas_path(&self.cas_dir, &digest);
-        let data_clone = Arc::clone(&data);
-        let write_ok = tokio::task::spawn_blocking(move || -> bool {
-            let Some(parent) = target_path.parent() else {
-                return false;
-            };
-            if need_mkdir || !parent.is_dir() {
-                if fs::create_dir_all(parent).is_err() {
-                    return false;
-                }
-            }
-            let tmp = parent.join(format!(
-                ".tmp-cas-{}-{}",
-                std::process::id(),
-                CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let ok = (|| -> std::io::Result<()> {
-                let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-                f.write_all(&data_clone)?;
-                fs::rename(&tmp, &target_path)?;
-                Ok(())
-            })()
-            .is_ok();
-            if !ok {
-                let _ = fs::remove_file(&tmp);
-            }
-            ok
-        })
-        .await
-        .unwrap_or(false);
-
-        if !write_ok {
-            return;
-        }
-        self.bucket_dirs_ready[bucket_byte as usize].store(true, Ordering::Relaxed);
-        // P1-12: check drop_epoch and atomically rename evicted files to `.evict.<seq>`
-        // BEFORE releasing `self.disk` lock so concurrent re-insertions can never be deleted.
-        let (tombstones, used_opt) = {
-            let mut guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
-            if self.drop_epoch.load(Ordering::Acquire) != epoch_at_start {
-                let tombs = if !guard.entries.contains_key(&key) {
-                    rename_evicted_to_tombstones(&self.cas_dir, std::slice::from_ref(&key))
-                } else {
-                    Vec::new()
-                };
-                (tombs, None)
-            } else {
-                let (evicted, used) = guard.insert(key, len, eff_disk_max);
-                let tombs = rename_evicted_to_tombstones(&self.cas_dir, &evicted);
-                (tombs, Some(used))
-            }
-        };
-        if let Some(used) = used_opt {
-            self.metrics.disk_cache_bytes.store(used, Ordering::Relaxed);
-        }
-        if !tombstones.is_empty() {
-            let _ = tokio::task::spawn_blocking(move || {
-                for tomb in tombstones {
-                    let _ = fs::remove_file(tomb);
-                }
-            })
-            .await;
-        }
+        self.put_ram_and_try_spawn_disk(digest, data);
     }
 
     pub fn is_known_durable(&self, digest: &str) -> bool {
@@ -1656,18 +1691,9 @@ impl CacheManager {
         }
         let cas_dir = self.cas_dir.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            if cas_dir.exists() {
-                for entry in fs::read_dir(&cas_dir)? {
-                    let entry = entry?;
-                    let path = entry.path();
-                    if path.is_dir() {
-                        let _ = fs::remove_dir_all(&path);
-                    } else {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
-            }
-            fs::create_dir_all(&cas_dir)?;
+            // The same ownership checks as startup leave unrelated files,
+            // symlinks and any non-CAS subtrees untouched.
+            recover_cas(&cas_dir, 0, 0)?;
             Ok(())
         })
         .await
@@ -1692,6 +1718,31 @@ impl CacheManager {
     }
 }
 
+fn write_cas_file(cas_dir: &Path, digest: &str, data: &[u8], need_mkdir: bool) -> std::io::Result<()> {
+    let root = CasDirectory::open(cas_dir)?;
+    let parent = root.path.join(&digest[..2]);
+    if need_mkdir || fs::symlink_metadata(&parent).is_err() {
+        match fs::create_dir(&parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let bucket = CasDirectory::open(&parent)?;
+    let tmp = bucket.path.join(format!(
+        ".tmp-cas-{}-{}",
+        std::process::id(),
+        CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let result = file.write_all(data).and_then(|_| fs::rename(&tmp, bucket.path.join(digest)));
+    if result.is_err() {
+        // Only a temporary file created successfully by this write is ours.
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 pub fn cas_path(cas_dir: &Path, digest: &str) -> PathBuf {
     cas_dir.join(&digest[0..2]).join(digest)
 }
@@ -1706,6 +1757,166 @@ mod tests {
         let mut h = DefaultHasher::new();
         v.hash(&mut h);
         h.finish()
+    }
+
+    #[tokio::test]
+    async fn clean_cas_minimum_filters_only_new_entries_before_permits() {
+        for raw in [None, Some(""), Some("-1"), Some("4K"), Some("18446744073709551616")] {
+            assert_eq!(min_clean_entry_bytes(raw), 0);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-min-cas-{}-{}", std::process::id(), CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let metrics = Arc::new(Metrics::default());
+        let open = |raw| CacheManager::open_with_disk_policy(
+            &dir, 16384, 16384, 8, 8, min_clean_entry_bytes(raw), metrics.clone(),
+        ).unwrap();
+        // The default policy admits tiny entries. Reopening with a threshold
+        // must keep existing entries readable and preserve their LRU touches.
+        let old = Arc::new(vec![0xa1; 9]);
+        let old_key = sha256_hex(&old);
+        let initial = open(None);
+        initial.put_ram_and_disk(old_key.clone(), old.clone()).await;
+        assert!(initial.is_cached_on_disk(&old_key));
+        drop(initial);
+        let cache = open(Some("4096"));
+        assert_eq!(cache.get(&old_key).await.unwrap(), old);
+        assert_eq!(metrics.disk_cache_hits_total.load(Ordering::Relaxed), 1);
+        cache.put_ram_and_try_spawn_disk(old_key.clone(), old.clone());
+        assert_eq!(metrics.cas_skipped_small_total.load(Ordering::Relaxed), 0);
+
+        let held = cache.disk_write_sem.acquire_many(MAX_CONCURRENT_DISK_WRITES as u32).await.unwrap();
+        for len in [9, 64] {
+            let bytes = Arc::new(vec![0xb2; len]);
+            let key = sha256_hex(&bytes);
+            tokio::time::timeout(Duration::from_secs(1), cache.put_ram_and_disk(key.clone(), bytes.clone()))
+                .await.expect("small awaited insert waited for disk");
+            cache.put_ram_and_try_spawn_disk(key.clone(), bytes.clone());
+            assert_eq!(cache.get(&key).await.unwrap(), bytes);
+            assert_eq!(Arc::strong_count(&bytes), 2, "only the caller and RAM retain the bytes");
+            assert!(!cache.is_cached_on_disk(&key));
+            assert!(!cas_path(cache.cas_dir(), &key).exists());
+        }
+        assert_eq!(metrics.ram_cache_hits_total.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.cas_skipped_saturated_total.load(Ordering::Relaxed), 0);
+        drop(held);
+        for byte in [0xc3, 0xd4] {
+            let bytes = Arc::new(vec![byte; 4096]);
+            let key = sha256_hex(&bytes);
+            if byte == 0xc3 {
+                cache.put_ram_and_disk(key.clone(), bytes.clone()).await;
+            } else {
+                cache.put_ram_and_try_spawn_disk(key.clone(), bytes.clone());
+                cache.wait_pending_disk_writes().await;
+            }
+            assert_eq!(fs::read(cas_path(cache.cas_dir(), &key)).unwrap(), *bytes);
+        }
+        assert_eq!(cache.disk_entry_count(), 3);
+        let rendered = metrics.render_prometheus();
+        assert!(rendered.contains("dtfs_clientd_disk_cache_min_entry_bytes 4096\n"));
+        assert!(rendered.contains("dtfs_clientd_cas_skipped_small_total 4\n"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_retains_the_stable_lru_suffix_under_both_limits() {
+        // The 1-byte file visited third is older than the discarded 8-byte
+        // object. It must not fill the hole left by that eviction.
+        let visits = [(30, 4), (20, 8), (10, 1), (30, 2), (50, 12), (40, 0)];
+        for (files, bytes) in [(4, 10), (2, 64), (usize::MAX, 10), (0, 64), (10, 0)] {
+            let mut index = StartupIndex::default();
+            let mut discarded = 0;
+            for (i, (mtime, size)) in visits.iter().copied().enumerate() {
+                let item = StartupEntry { hash: [i as u8; 32], size, dev: 0, ino: 0 };
+                index.consider(mtime, item, files, bytes, |_| discarded += 1);
+                assert!(index.by_age.len() <= files && index.bytes <= bytes as u128);
+                assert_eq!(index.by_age.len() + discarded, i + 1);
+            }
+            let mut chronological: Vec<_> = visits.iter().copied().enumerate().collect();
+            chronological.sort_by_key(|(_, (mtime, _))| *mtime);
+            let mut expected = DiskIndexState::with_max_files(files);
+            for (i, (_, size)) in chronological {
+                expected.insert(DigestKey::Sha256([i as u8; 32]), size, bytes);
+            }
+            let actual = index.finish(files);
+            assert_eq!(actual.used_bytes, expected.used_bytes);
+            assert!(actual.order.values().eq(expected.order.values()));
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_and_saturated_writes_keep_only_owned_bounded_cas_entries() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-cas-restart-{}-{}",
+            std::process::id(),
+            CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let cas = dir.join("cas");
+        let mut names = Vec::new();
+        for i in 0..64u8 {
+            let data = vec![i; 1 + i as usize % 3];
+            let digest = sha256_hex(&data);
+            let path = cas_path(&cas, &digest);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = fs::File::create_new(&path).unwrap();
+            file.write_all(&data).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(100 + i as u64)).unwrap();
+            names.push(digest);
+        }
+        let outside = dir.join("stage");
+        fs::create_dir(&outside).unwrap();
+        let prefix = (0..=255).map(|i| format!("{i:02x}")).find(|s| !cas.join(s).exists()).unwrap();
+        symlink(&outside, cas.join(&prefix)).unwrap();
+        let foreign = outside.join(format!("{prefix}{:062x}", 0));
+        fs::write(&foreign, b"keep").unwrap();
+        let bucket = cas.join(&names[63][..2]);
+        let leaf_link = bucket.join(format!("{}{:062x}", &names[63][..2], 0));
+        symlink(&foreign, &leaf_link).unwrap();
+        let stray = bucket.join(".tmp-user");
+        fs::write(&stray, b"keep").unwrap();
+        for i in 0..64 {
+            fs::write(bucket.join(format!(".tmp-cas-123-{i}")), b"x").unwrap();
+            fs::write(bucket.join(format!(".evict.123-{i}")), b"x").unwrap();
+        }
+        let metrics = Arc::new(Metrics::default());
+        let cache = CacheManager::open_with_caps(&dir, 0, 4, 4, 4, metrics.clone()).unwrap();
+        assert_eq!(cache.disk_entry_count(), 2);
+        assert_eq!(metrics.disk_cache_bytes.load(Ordering::Relaxed), 4);
+        for (i, key) in names.iter().enumerate() {
+            assert_eq!(cache.is_cached_on_disk(key), i >= 62);
+            assert_eq!(cas_path(&cas, key).is_file(), i >= 62);
+        }
+        assert!(fs::read_dir(&bucket).unwrap().all(|f| {
+            !cas_temporary(f.unwrap().file_name().to_str().unwrap())
+        }));
+        let held = cache.disk_write_sem.acquire_many(MAX_CONCURRENT_DISK_WRITES as u32).await.unwrap();
+        let data = Arc::new(b"new".to_vec());
+        let digest = sha256_hex(&data);
+        for _ in 0..64 {
+            cache.put_ram_and_spawn_disk(digest.clone(), data.clone());
+            cache.put_ram_and_try_spawn_disk(digest.clone(), data.clone());
+        }
+        assert_eq!(Arc::strong_count(&data), 1);
+        assert!(metrics.render_prometheus().contains("dtfs_clientd_cas_skipped_saturated_total 128\n"));
+        let pending = cache.put_ram_and_disk(digest.clone(), data);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("awaited writer did not wait for a permit"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(held);
+        pending.await;
+        assert!(cache.is_cached_on_disk(&digest));
+        assert_eq!(cache.get(&digest).await.unwrap().as_slice(), b"new");
+        cache.drop_read_caches().await.unwrap();
+        assert_eq!(cache.disk_entry_count(), 0);
+        assert_eq!(fs::read(&foreign).unwrap(), b"keep");
+        assert_eq!(fs::read(&stray).unwrap(), b"keep");
+        assert!(leaf_link.is_symlink());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

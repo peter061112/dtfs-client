@@ -61,6 +61,8 @@ pub struct CapsSnapshot {
     pub coherence_endpoint: Option<String>,
     pub data_plane_mode: String,
     pub cloned_queues: u64,
+    pub dev_fuse_uring_workers: u64,
+    pub dev_fuse_blocking_workers: u64,
 }
 
 /// Shared state for the embedded HTTP observability server.
@@ -338,6 +340,8 @@ mod tests {
                 coherence_endpoint: Some("http://127.0.0.1:17930".to_owned()),
                 data_plane_mode: "clientd".to_owned(),
                 cloned_queues: 4,
+                dev_fuse_uring_workers: 3,
+                dev_fuse_blocking_workers: 1,
             }),
         });
 
@@ -361,6 +365,8 @@ mod tests {
         assert!(caps.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(caps.contains("\"abi_minor\": 39"));
         assert!(caps.contains("\"transport\": \"cloned_dev_fuse\""));
+        assert!(caps.contains("\"dev_fuse_uring_workers\": 3"));
+        assert!(caps.contains("\"dev_fuse_blocking_workers\": 1"));
         assert!(caps.contains("\"coherence_mode\": \"single_writer\""));
 
         let not_found = http_req(addr, "GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
@@ -419,6 +425,8 @@ mod tests {
                 coherence_endpoint: None,
                 data_plane_mode: "clientd".to_owned(),
                 cloned_queues: 1,
+                dev_fuse_uring_workers: 0,
+                dev_fuse_blocking_workers: 1,
             }),
         });
 
