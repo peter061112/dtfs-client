@@ -1,4 +1,6 @@
 mod kernel;
+#[cfg(target_os = "linux")]
+mod range;
 mod usage;
 use dtfs_client::{
     Client, Config, Error, LocalDiskCacheConfig, Result, RpcRetry, MAX_IDEMPOTENT_RETRIES, MAX_IO,
@@ -14,6 +16,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 const USAGE: &str = "DTFS\n\
+  dtfs range collapse|insert PATH OFFSET LENGTH (Linux, bytes, exclusive access required)\n\
   dtfs login [--endpoint URL] [--prefix /p] [--readonly] [--ttl 30d] [--token-out FILE] [--oidc-issuer URL]\n\
   dtfs logout [--endpoint URL]\n\
   dtfs whoami [--endpoint URL] [--token-file FILE]\n\
@@ -1897,6 +1900,10 @@ fn kernel_gds_ext4_dir(args: &Args) -> Result<Option<&Path>> {
 fn run(args: Args) -> Result<()> {
     let args = normalize_cli_command(args)?;
     let command = args.words.first().map(String::as_str).unwrap_or("help");
+    #[cfg(target_os = "linux")]
+    if command == "range" {
+        return range::command(&args);
+    }
     if command == "help" {
         print!("{USAGE}");
         return Ok(());
@@ -4183,6 +4190,198 @@ fn main() {
 mod tests {
     use super::*;
     use base64::Engine as _;
+
+    #[cfg(target_os = "linux")]
+    fn with_range_file(name: &str, check: impl FnOnce(&Path, &File)) {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = env::temp_dir().join(format!("dtfs-range-{name}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("segments");
+        let file = File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+        check(&path, &file);
+        drop(file);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn range_validation_checks_alignment_eof_and_overflow() {
+        // fast-covers: crates/cli/src/range.rs#validate
+        let p = 4096;
+        for insert in [false, true] {
+            for (offset, length) in [(1, p), (p, p - 1), (p, 0), (3 * p, p), (4 * p, p)] {
+                assert_eq!(
+                    range::validate(insert, 3 * p, offset, length).unwrap_err().code,
+                    libc::EINVAL
+                );
+            }
+        }
+        for len in [2 * p, 3 * p] {
+            assert_eq!(range::validate(false, 3 * p, p, len).unwrap_err().code, libc::EINVAL);
+        }
+        assert_eq!(range::validate(false, 3 * p + 1, p, 2 * p).unwrap(), p + 1);
+        assert_eq!(range::validate(true, p + 1, p, 3 * p).unwrap(), 4 * p + 1);
+        let max = i64::MAX as u64;
+        assert_eq!(range::validate(true, max - p, 0, p).unwrap(), max);
+        for size in [max - p + 1, u64::MAX] {
+            assert_eq!(range::validate(true, size, 0, p).unwrap_err().code, libc::EFBIG);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn range_command_preserves_hard_links_and_open_handles() {
+        // fast-covers: crates/cli/src/main.rs#@file
+        // fast-covers: crates/cli/src/main.rs#run
+        // fast-covers: crates/cli/src/main.rs#with_range_file
+        // fast-covers: crates/cli/src/range.rs#@file
+        // fast-covers: crates/cli/src/range.rs#command
+        // fast-covers: crates/cli/src/range.rs#is_dtfs_fuse
+        // fast-covers: crates/cli/src/range.rs#allocate
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        assert!(USAGE.contains("dtfs range"));
+        with_range_file("links", |path, file| {
+            let p = 4096;
+            let alias = path.with_file_name("alias");
+            let head = vec![b'A'; p];
+            let original = [head.clone(), vec![b'B'; 2 * p], vec![b'!']].concat();
+            file.write_all_at(&original, 0).unwrap();
+            file.sync_all().unwrap();
+            std::fs::hard_link(path, &alias).unwrap();
+            let stat = file.metadata().unwrap();
+            let device = format!("{}:{}", libc::major(stat.dev()), libc::minor(stat.dev()));
+            let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+            let dtfs_fuse = mounts.lines().any(|line| {
+                line.split_whitespace().nth(2) == Some(device.as_str())
+                    && (line.contains(" - fuse.dtfs ") || line.contains(" - fuse.dtfs-fuse "))
+            });
+            assert_eq!(range::is_dtfs_fuse(file).unwrap(), dtfs_fuse);
+            let args = |op: &str, len: &str| {
+                let words = ["range", op, alias.to_str().unwrap(), "4096", len];
+                Args::parse(words.into_iter().map(String::from)).unwrap()
+            };
+            range::command(&args("collapse", "8192")).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), [head.clone(), vec![b'!']].concat());
+            run(args("insert", "12288")).unwrap();
+            let expected = [head, vec![0; 3 * p], vec![b'!']].concat();
+            let mut readback = vec![0; expected.len()];
+            file.read_exact_at(&mut readback, 0).unwrap();
+            assert_eq!(readback, expected);
+            assert_eq!(file.metadata().unwrap().len(), expected.len() as u64);
+            for link in [path, alias.as_path()] {
+                assert_eq!(std::fs::metadata(link).unwrap().ino(), stat.ino());
+                assert_eq!(std::fs::read(link).unwrap(), expected);
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn range_shift_preserves_holes_and_allocated_zero_pages() {
+        // fast-covers: crates/cli/src/range.rs#shift
+        // fast-covers: crates/cli/src/range.rs#extents
+        // fast-covers: crates/cli/src/range.rs#rewrite
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+        with_range_file("sparse", |path, file| {
+            let p = 4096u64;
+            file.write_all_at(&[b'A'; 4096], 0).unwrap();
+            file.write_all_at(&[0; 4096], p).unwrap();
+            file.write_all_at(b"!", 3 * p).unwrap();
+            file.sync_all().unwrap();
+            let original = std::fs::read(path).unwrap();
+            let seek = |offset: u64, whence| {
+                // SAFETY: file owns the live descriptor for the entire call.
+                unsafe { libc::lseek(file.as_raw_fd(), offset as _, whence) }
+            };
+            assert_eq!(seek(p, libc::SEEK_HOLE), (2 * p) as i64);
+            let size = 3 * p + 1;
+            range::shift(file, true, p, p, size, size + p).unwrap();
+            assert_eq!(seek(p, libc::SEEK_DATA), (2 * p) as i64);
+            assert_eq!(seek(2 * p, libc::SEEK_HOLE), (3 * p) as i64);
+            assert_eq!(seek(3 * p, libc::SEEK_DATA), (4 * p) as i64);
+            let mut expected = vec![b'A'; 4096];
+            expected.extend_from_slice(&[0; 3 * 4096]);
+            expected.push(b'!');
+            assert_eq!(std::fs::read(path).unwrap(), expected);
+            range::shift(file, false, p, p, size + p, size).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), original);
+            assert_eq!(seek(p, libc::SEEK_DATA), p as i64);
+            assert_eq!(seek(p, libc::SEEK_HOLE), (2 * p) as i64);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn range_shift_bounds_affected_tail_before_mutation() {
+        // fast-covers: crates/cli/src/range.rs#shift
+        use std::os::unix::fs::FileExt;
+        with_range_file("limit", |path, file| {
+            let p = 4096u64;
+            let max = 16u64 << 20;
+            let size = p + max;
+            file.write_all_at(b"start", 0).unwrap();
+            file.write_all_at(b"!", size - 1).unwrap();
+            file.sync_all().unwrap();
+            for (insert, offset, target) in [(true, p, size + p), (false, 0, size - p)] {
+                let error = range::shift(file, insert, offset, p, size, target).unwrap_err();
+                assert_eq!(error.code, libc::EOPNOTSUPP);
+                assert_eq!(file.metadata().unwrap().len(), size);
+            }
+            let error = range::shift(file, false, p, p, size - 1, size - p - 1).unwrap_err();
+            assert_eq!(error.code, libc::EAGAIN);
+            // The limit applies to the affected tail, not to total file size.
+            range::shift(file, false, p, max - p, size, 2 * p).unwrap();
+            let mut expected = vec![0; 8192];
+            expected[..5].copy_from_slice(b"start");
+            expected[8191] = b'!';
+            assert_eq!(std::fs::read(path).unwrap(), expected);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn range_rejected_extension_does_not_rewrite_the_tail() {
+        // fast-covers: crates/cli/src/range.rs#shift
+        use std::os::unix::fs::FileExt;
+        with_range_file("readonly", |path, file| {
+            let data = vec![b'X'; 4097];
+            file.write_all_at(&data, 0).unwrap();
+            file.sync_all().unwrap();
+            let read = File::open(path).unwrap();
+            let expected = read.set_len(8193).unwrap_err().raw_os_error().unwrap();
+            let err = range::shift(&read, true, 4096, 4096, 4097, 8193).unwrap_err();
+            assert_eq!(err.code, expected);
+            assert_eq!(std::fs::read(path).unwrap(), data);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn range_invalid_commands_leave_bytes_unchanged() {
+        // fast-covers: crates/cli/src/main.rs#run
+        // fast-covers: crates/cli/src/range.rs#command
+        use std::os::unix::fs::FileExt;
+        with_range_file("invalid", |path, file| {
+            let original = vec![b'A'; 8192];
+            file.write_all_at(&original, 0).unwrap();
+            let name = path.to_str().unwrap();
+            for words in [
+                vec!["range"],
+                vec!["range", "unknown", name, "0", "4096"],
+                vec!["range", "insert", name, "-1", "4096"],
+                vec!["range", "insert", name, "0", "abc"],
+                vec!["range", "collapse", name, "4096", "4096"],
+                vec!["range", "insert", name, "8192", "4096"],
+                vec!["range", "collapse", name, "1", "4096"],
+                vec!["range", "collapse", name, "0", "4096", "--read-only=true"],
+            ] {
+                let args = Args::parse(words.iter().map(|w| w.to_string())).unwrap();
+                assert_eq!(run(args).unwrap_err().code, libc::EINVAL, "{words:?}");
+                assert_eq!(std::fs::read(path).unwrap(), original);
+            }
+        });
+    }
 
     #[test]
     fn v030_login_token_local_mount_and_auth_args_parse_and_propagate() {

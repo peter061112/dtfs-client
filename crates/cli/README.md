@@ -37,3 +37,33 @@ No lazy/forced unmount is enabled.
 Unit assets cover parsing, endpoint rejection, exact type detection, fd-only mount
 data and budget bounds. They have not been executed in this code-generation stage;
 actual kernel mounting is reserved for the dedicated Spot acceptance lane.
+
+## Shift a range on Linux
+
+Run the command on a local path on the mounted filesystem. Use a file with
+exclusive access and no concurrent writers or writable mappings. Both arguments
+after the path are decimal bytes, in multiples of 4096.
+
+```sh
+dtfs range collapse /mnt/dtfs/example.bin 4096 8192
+dtfs range insert /mnt/dtfs/example.bin 4096 8192
+```
+
+Collapse removes bytes and moves the following data to the left. It must leave
+at least one byte after the removed interval. Insert moves the tail right and
+creates a hole. Its offset must be before EOF. The commands change the file
+in place and preserve the inode, open descriptors and hard links.
+
+The command requires a regular file opened for reading and writing. It takes a
+nonblocking advisory lock and tries Linux fallocate first. The JSON reply reports
+the final size and either `native` or `fuse-compat`. Only EOPNOTSUPP on a DTFS
+FUSE mount selects the compatibility implementation. Other applications that
+call fallocate directly still receive the kernel's own result.
+
+The compatibility path limits both the original and resulting tail to 16 MiB.
+It snapshots that tail in RAM, uses SEEK_DATA and SEEK_HOLE to retain sparse
+pages, then checks the bytes, holes and length after fsync. An ordinary write or
+verification error triggers a restore attempt. If the restore also fails, inspect
+the file before continuing. These operations are **not crash atomic**. An
+interruption or a writer that ignores the advisory lock can leave partial
+changes. Keep an independent copy of important data.
