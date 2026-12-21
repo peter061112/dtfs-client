@@ -11,6 +11,8 @@
 //!   `span <= 16 MiB`).
 //! - Mandatory SHA-256 verification on every fetched chunk/member.
 
+pub mod worker;
+
 use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::qos::AtomicGcraLimiter;

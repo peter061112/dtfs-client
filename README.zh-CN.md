@@ -13,6 +13,41 @@
 
 ---
 
+## 单节点挂载 S3 工作区
+
+只用公开仓库即可构建 `dtfs-worker`。它通过 Linux FUSE 直连支持条件写入的 S3 桶，无需私有 DTFS 服务、元数据进程或本地服务端共享库。请准备 Rust 1.95、pkg-config、libfuse3 开发头文件和 fusermount3，并确认当前用户能访问 `/dev/fuse`。
+
+```sh
+cargo build --locked --release -p dtfs-fuse --bin dtfs-worker
+worker="${CARGO_TARGET_DIR:-target}/release/dtfs-worker"
+cfg="$HOME/.config/dtfs-worker/config.json"
+umask 077
+mkdir -p "$(dirname "$cfg")" "$HOME/workspace"
+```
+
+将以下配置保存到 `$cfg`，按实际情况填写端点、区域、桶名、独占的新前缀和凭据文件绝对路径。用密钥管理工具单独生成含 `access_key` 和 `secret_key` 两个字符串字段的 JSON 凭据文件。两个文件都应归当前用户所有，权限设为 `0600`。
+
+```json
+{
+  "endpoint": "https://s3.example.org",
+  "region": "us-east-1",
+  "bucket": "my-workspace",
+  "prefix": "work/user-one",
+  "credentials_file": "/home/user/.config/dtfs-worker/credentials.json"
+}
+```
+
+新前缀**只初始化一次**，然后在前台挂载。
+
+```sh
+"$worker" init "$cfg"
+"$worker" mount "$cfg" "$HOME/workspace"
+```
+
+在另一终端执行 `fusermount3 -u "$HOME/workspace"` 卸载。进程退出后，在原终端执行 `"$worker" check "$cfg"` 校验远端数据。重启后重新设置 `worker` 和 `cfg`，只执行挂载命令。
+
+此格式使用独立命名空间，仅支持一个活跃写入者。整个工作区最多容纳 8,192 个节点（含根目录）、32,768 个数据块引用，清单上限为 8 MiB。TLS、寻址方式、权限和恢复步骤见[单节点使用指南](crates/fuse/WORKER.md)。
+
 ## 多 Pod FUSE v2 长稳写入测试报告（`v0.2.1-rc1`）
 
 DTFS `v0.2.1-rc1` 已完成 **5 节点 / 8 并发 FUSE v2 挂载**（3 个多容器 Kubernetes Pod 共 6 路并发挂载 + 2 台独立宿主机挂载）连续 **`8 小时 03 分 20 秒`（`29,000s`）** 不间断高强度小文件写入与跨节点一致性压测验收：

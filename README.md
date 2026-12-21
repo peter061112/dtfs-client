@@ -16,6 +16,41 @@ and 10B-scale small-file workloads backed by S3-compatible object storage.
 
 ---
 
+## Mount a single-node S3 workspace
+
+Build `dtfs-worker` from this public repository alone. It needs Linux FUSE and an S3 bucket with conditional PUT support. No private DTFS service, metadata daemon or local-server library is required. Use Rust 1.95, pkg-config, libfuse3 headers, fusermount3 and access to `/dev/fuse`.
+
+```sh
+cargo build --locked --release -p dtfs-fuse --bin dtfs-worker
+worker="${CARGO_TARGET_DIR:-target}/release/dtfs-worker"
+cfg="$HOME/.config/dtfs-worker/config.json"
+umask 077
+mkdir -p "$(dirname "$cfg")" "$HOME/workspace"
+```
+
+Save the following as `$cfg`, using your endpoint, region, bucket, a fresh dedicated prefix and an absolute credentials path. Have your secret manager provision a separate JSON file with `access_key` and `secret_key` strings. Own both files and set their permissions to `0600`.
+
+```json
+{
+  "endpoint": "https://s3.example.org",
+  "region": "us-east-1",
+  "bucket": "my-workspace",
+  "prefix": "work/user-one",
+  "credentials_file": "/home/user/.config/dtfs-worker/credentials.json"
+}
+```
+
+Initialize the prefix **once**, then mount in the foreground.
+
+```sh
+"$worker" init "$cfg"
+"$worker" mount "$cfg" "$HOME/workspace"
+```
+
+Unmount from another terminal with `fusermount3 -u "$HOME/workspace"`. After the worker exits, run `"$worker" check "$cfg"` to verify the stored data. On restart, set `worker` and `cfg` again and run only the mount command.
+
+This single-writer format has its own namespace and limits of 8,192 nodes including the root, 32,768 chunk references and an 8 MiB manifest. See the [worker guide](crates/fuse/WORKER.md) for TLS, addressing, permissions and recovery.
+
 ## Multi-Pod FUSE v2 Long-Run Write Stability Verification (`v0.2.1-rc1`)
 
 DTFS `v0.2.1-rc1` passed an uninterrupted **8h 03m 20s (`29,000s`) multi-node,
