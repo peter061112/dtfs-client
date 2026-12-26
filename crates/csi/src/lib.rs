@@ -18,7 +18,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -240,6 +240,67 @@ pub(crate) async fn reap_child_bounded(
                 let _ = child.wait().await;
                 eprintln!("dtfs-csi: degraded {label} was finally reaped");
             });
+        }
+    }
+}
+
+/// RAII guard for spawned daemon `Child` handles until persisted into registry state
+/// (`F-P0-12`). Guarantees early `?` error returns and future cancellations kill and reap
+/// the daemon instead of leaking orphan processes or zombies.
+struct ChildGuard {
+    child: Option<tokio::process::Child>,
+    degraded: Arc<AtomicBool>,
+    label: String,
+}
+
+impl ChildGuard {
+    fn new(child: tokio::process::Child, degraded: Arc<AtomicBool>, label: String) -> Self {
+        Self {
+            child: Some(child),
+            degraded,
+            label,
+        }
+    }
+
+    fn id(&self) -> Option<u32> {
+        self.child.as_ref().and_then(|c| c.id())
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(c) => c.try_wait(),
+            None => Ok(None),
+        }
+    }
+
+    fn mark_exited(&mut self) {
+        self.child = None;
+    }
+
+    fn disarm(mut self) -> Option<tokio::process::Child> {
+        self.child.take()
+    }
+
+    async fn kill_and_reap(mut self) {
+        if let Some(child) = self.child.take() {
+            reap_child_bounded(child, self.degraded.clone(), self.label.clone()).await;
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let degraded = self.degraded.clone();
+                let label = self.label.clone();
+                handle.spawn(async move {
+                    reap_child_bounded(child, degraded, label).await;
+                });
+            } else {
+                let _ = child.try_wait();
+            }
         }
     }
 }
@@ -1855,6 +1916,22 @@ impl Driver {
                 "DTFS_CSI_SHARED_MOUNT_ROOT must be a canonical absolute non-root path",
             ));
         }
+        // F-P1-17: On startup, reconcile surviving shared mounts under `root` and their
+        // staged bind mounts from `/proc/self/mountinfo` so restart with absent/incomplete
+        // `state.json` preserves `shared_mount_id` and `staged_paths`.
+        if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") {
+            if let Ok(mut state) = self.state.try_lock() {
+                if reconcile_shared_mounts_from_mountinfo_text(
+                    &mut state,
+                    &root,
+                    &self.default_cache_root,
+                    &self.state_file,
+                    &mountinfo,
+                ) {
+                    let _ = self.persist(&state);
+                }
+            }
+        }
         self.shared_mount_root = Some(root);
         Ok(self)
     }
@@ -1865,7 +1942,29 @@ impl Driver {
                 "DTFS_CSI_DEFAULT_CACHE_ROOT must be a canonical absolute non-root path",
             ));
         }
+        let prev_default = self.default_cache_root.clone();
         self.default_cache_root = root;
+        // F-P1-17: If `with_shared_mount_root` ran before `with_default_cache_root`,
+        // update any adopted shared mounts that received the old default cache path.
+        if self.shared_mount_root.is_some() && prev_default != self.default_cache_root {
+            if let Ok(mut state) = self.state.try_lock() {
+                let mut changed = false;
+                for (mid, rec) in state.shared_mounts.iter_mut() {
+                    let old_default_path = prev_default.join(mid).to_string_lossy().into_owned();
+                    if rec.cache_path == old_default_path {
+                        rec.cache_path = self
+                            .default_cache_root
+                            .join(mid)
+                            .to_string_lossy()
+                            .into_owned();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = self.persist(&state);
+                }
+            }
+        }
         Ok(self)
     }
     pub fn with_clientd_binary(mut self, path: PathBuf) -> Self {
@@ -1959,11 +2058,14 @@ impl Driver {
     }
     /// Ensure the node-wide shared host mountpoint for `(driver, params)` is mounted
     /// and healthy, reusing the existing superblock + daemon across all PVCs of the
-    /// same StorageClass.
+    /// same StorageClass, and atomically registering `(stage_key, volume_id)` into
+    /// `staged_paths` while holding `shared:{mount_id}` (`F-P0-12` TOCTOU elimination).
     async fn ensure_shared_mount(
         &self,
         driver: &str,
         params: &BTreeMap<String, String>,
+        stage_key: &str,
+        volume_id: &str,
     ) -> Result<shared_mount::SharedMountRecord, Status> {
         let shared_root = self
             .shared_mount_root
@@ -1999,34 +2101,100 @@ impl Driver {
                 None => true,
             };
             if let Some(ent) = entry {
-                if matches_driver(driver, &ent.fstype) && is_mount_healthy(&host_mp) && daemon_ok {
-                    return Ok(rec);
+                if matches_driver(driver, &ent.fstype)
+                    && is_mount_healthy_async(&host_mp).await
+                    && daemon_ok
+                {
+                    let mut s = self.state.lock().await;
+                    let prev_val = {
+                        let shared_rec = s
+                            .shared_mounts
+                            .entry(mount_id.clone())
+                            .or_insert_with(|| rec.clone());
+                        shared_rec
+                            .staged_paths
+                            .insert(stage_key.to_owned(), volume_id.to_owned())
+                    };
+                    if let Err(err) = self.persist(&s) {
+                        if let Some(shared_rec) = s.shared_mounts.get_mut(&mount_id) {
+                            match prev_val {
+                                Some(old) => {
+                                    shared_rec.staged_paths.insert(stage_key.to_owned(), old);
+                                }
+                                None => {
+                                    shared_rec.staged_paths.remove(stage_key);
+                                }
+                            }
+                        }
+                        return Err(err);
+                    }
+                    let updated = s.shared_mounts[&mount_id].clone();
+                    shared_mount::write_mount_descriptor(&self.state_file, &updated);
+                    return Ok(updated);
                 }
             }
-            // Stale or unhealthy shared mount — clean up before remounting.
+            // Stale or unhealthy shared mount — clean up before remounting. Live `staged_paths`
+            // are refreshed from `s.shared_mounts[&mount_id]` under `self.state.lock().await`
+            // upon recovery completion so concurrent state updates are never overwritten by a
+            // stale pre-recovery snapshot (`F-P0-12`).
             eprintln!(
                 "dtfs-csi: shared mount {mount_id} at {} is stale/unhealthy; recovering",
                 host_mp.display()
             );
             let _ = force_unmount_dead_mount(&host_mp).await;
             if let Some(pid) = rec.daemon_pid {
-                shared_mount::stop_tracked_daemon_pid(pid, &["dtfs-clientd", "dtfs"]);
+                let _ = tokio::task::spawn_blocking(move || {
+                    shared_mount::stop_tracked_daemon_pid(pid, &["dtfs-clientd", "dtfs"]);
+                })
+                .await;
             }
             if let Some(cg) = &rec.cgroup_path {
-                cgroup::cleanup_mount_cgroup(Path::new(cg));
+                let cg_path = PathBuf::from(cg);
+                let _ = tokio::task::spawn_blocking(move || {
+                    cgroup::cleanup_mount_cgroup(&cg_path);
+                })
+                .await;
             }
         } else if let Some(ent) = Self::mount_entry(&host_mp)? {
             // Orphan host mount left from a prior plugin instance with empty registry.
-            if matches_driver(driver, &ent.fstype) && is_mount_healthy(&host_mp) {
+            if matches_driver(driver, &ent.fstype) && is_mount_healthy_async(&host_mp).await {
+                let mountinfo_text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                let entries = parse_mountinfo_entries(&mountinfo_text);
+                let desc = load_mount_descriptor(&self.state_file, &mount_id);
+                let mut s = self.state.lock().await;
+                let mut surviving = collect_surviving_staged_paths_for_shared(
+                    &entries,
+                    shared_root,
+                    &ent,
+                    &s.mounts,
+                    desc.as_ref().map(|d| &d.staged_paths),
+                );
+                if let Some(ref d) = desc {
+                    for (k, v) in &d.staged_paths {
+                        if s.mounts.get(k).is_some_and(|m| m.kind == "stage") {
+                            surviving.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
+                let mut backfilled_stage_paths: Vec<String> = Vec::new();
+                for stage_p in surviving.keys() {
+                    if let Some(m) = s.mounts.get_mut(stage_p) {
+                        if m.kind == "stage" && m.shared_mount_id.is_none() {
+                            m.shared_mount_id = Some(mount_id.clone());
+                            backfilled_stage_paths.push(stage_p.clone());
+                        }
+                    }
+                }
+                surviving.insert(stage_key.to_owned(), volume_id.to_owned());
                 let adopted = shared_mount::SharedMountRecord {
                     mount_id: mount_id.clone(),
                     driver: driver.to_owned(),
                     mount_key: spec.mount_key.clone(),
                     host_mountpoint: host_mp_str.clone(),
                     dev_id: ent.dev_id,
-                    daemon_pid: None,
-                    metrics_addr: None,
-                    dtf1_addr: None,
+                    daemon_pid: desc.as_ref().and_then(|d| d.daemon_pid),
+                    metrics_addr: desc.as_ref().and_then(|d| d.metrics_addr.clone()),
+                    dtf1_addr: desc.as_ref().and_then(|d| d.dtf1_addr.clone()),
                     cache_path: cache_path_str.clone(),
                     cache_disk_bytes: spec.cache_disk_bytes,
                     cache_memory_bytes: spec.cache_memory_bytes,
@@ -2035,15 +2203,24 @@ impl Driver {
                     read_bps: spec.read_bps,
                     write_bps: spec.write_bps,
                     cpu_limit_milli: spec.cpu_limit_milli,
-                    cgroup_path: None,
+                    cgroup_path: desc.as_ref().and_then(|d| d.cgroup_path.clone()),
                     max_conn_pool: spec.max_conn_pool,
                     exclusive: spec.exclusive,
                     server_root: server_root.clone(),
-                    staged_paths: BTreeMap::new(),
+                    staged_paths: surviving,
                 };
-                let mut s = self.state.lock().await;
                 s.shared_mounts.insert(mount_id.clone(), adopted.clone());
-                self.persist(&s)?;
+                if let Err(err) = self.persist(&s) {
+                    s.shared_mounts.remove(&mount_id);
+                    for stage_p in backfilled_stage_paths {
+                        if let Some(m) = s.mounts.get_mut(&stage_p) {
+                            if m.shared_mount_id.as_deref() == Some(mount_id.as_str()) {
+                                m.shared_mount_id = None;
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
                 shared_mount::write_mount_descriptor(&self.state_file, &adopted);
                 return Ok(adopted);
             } else {
@@ -2063,7 +2240,7 @@ impl Driver {
         let mut metrics_addr: Option<String> = None;
         let mut dtf1_addr: Option<String> = None;
         let mut cgroup_path: Option<String> = None;
-        let mut child_to_reap: Option<tokio::process::Child> = None;
+        let mut child_guard: Option<ChildGuard> = None;
 
         let apply_cgroup_for_pid = |pid: u32| -> Result<Option<String>, Status> {
             let Some(milli) = spec.cpu_limit_milli else {
@@ -2137,26 +2314,24 @@ impl Driver {
                         cgroup::recommended_worker_threads(milli).to_string(),
                     );
                 }
-                let child = clientd_cmd.spawn().map_err(internal)?;
-                let pid = child
-                    .id()
-                    .ok_or_else(|| internal("dtfs-clientd exited immediately"))?;
+                let child = ChildGuard::new(
+                    clientd_cmd.spawn().map_err(internal)?,
+                    self.degraded.clone(),
+                    format!("dtfs-clientd rollback for {mount_id}"),
+                );
+                let pid = match child.id() {
+                    Some(pid) => pid,
+                    None => {
+                        child.kill_and_reap().await;
+                        return Err(internal("dtfs-clientd exited immediately"));
+                    }
+                };
                 if let Err(err) = apply_cgroup_for_pid(pid).map(|cg| cgroup_path = cg) {
-                    reap_child_bounded(
-                        child,
-                        self.degraded.clone(),
-                        format!("dtfs-clientd cgroup rollback for {mount_id}"),
-                    )
-                    .await;
+                    child.kill_and_reap().await;
                     return Err(err);
                 }
                 if let Err(err) = self.wait_for_clientd_healthz(&listen_http).await {
-                    reap_child_bounded(
-                        child,
-                        self.degraded.clone(),
-                        format!("dtfs-clientd startup rollback for {mount_id}"),
-                    )
-                    .await;
+                    child.kill_and_reap().await;
                     if let Some(cg) = &cgroup_path {
                         cgroup::cleanup_mount_cgroup(Path::new(cg));
                     }
@@ -2166,7 +2341,7 @@ impl Driver {
                 dtf1_addr = Some(listen_dtf1.clone());
                 metrics_addr = Some(listen_http);
                 effective_data_server = Some(listen_dtf1);
-                child_to_reap = Some(child);
+                child_guard = Some(child);
                 // Rate limits are enforced on BOS network IO in per-mount dtfs-clientd
                 // so local cache hits remain full speed while network IO is strictly paced.
                 pass_rates_to_kernel = false;
@@ -2214,13 +2389,8 @@ impl Driver {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::inherit());
             if let Err(err) = Self::command(&mut cmd).await {
-                if let Some(child) = child_to_reap.take() {
-                    reap_child_bounded(
-                        child,
-                        self.degraded.clone(),
-                        format!("dtfs-clientd kernel mount rollback for {mount_id}"),
-                    )
-                    .await;
+                if let Some(guard) = child_guard.take() {
+                    guard.kill_and_reap().await;
                 }
                 if let Some(cg) = &cgroup_path {
                     cgroup::cleanup_mount_cgroup(Path::new(cg));
@@ -2313,34 +2483,60 @@ impl Driver {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::inherit());
 
-            let mut child = cmd.spawn().map_err(internal)?;
-            let pid = child
-                .id()
-                .ok_or_else(|| internal("DTFS FUSE daemon exited immediately"))?;
+            let mut child = ChildGuard::new(
+                cmd.spawn().map_err(internal)?,
+                self.degraded.clone(),
+                format!("DTFS shared FUSE daemon rollback for {mount_id}"),
+            );
+            let pid = match child.id() {
+                Some(pid) => pid,
+                None => {
+                    child.kill_and_reap().await;
+                    return Err(internal("DTFS FUSE daemon exited immediately"));
+                }
+            };
             if let Err(err) = apply_cgroup_for_pid(pid).map(|cg| cgroup_path = cg) {
-                reap_child_bounded(
-                    child,
-                    self.degraded.clone(),
-                    format!("DTFS FUSE cgroup rollback for {mount_id}"),
-                )
-                .await;
+                child.kill_and_reap().await;
                 return Err(err);
             }
             let mut mounted = false;
             for _ in 0..150 {
-                if let Some(status) = child.try_wait().map_err(internal)? {
-                    if let Some(cg) = &cgroup_path {
-                        cgroup::cleanup_mount_cgroup(Path::new(cg));
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        child.mark_exited();
+                        if let Some(cg) = &cgroup_path {
+                            cgroup::cleanup_mount_cgroup(Path::new(cg));
+                        }
+                        return Err(internal(format!(
+                            "DTFS shared FUSE mount exited {status}"
+                        )));
                     }
-                    return Err(internal(format!(
-                        "DTFS shared FUSE mount exited {status}"
-                    )));
+                    Ok(None) => {}
+                    Err(err) => {
+                        child.kill_and_reap().await;
+                        let _ = force_unmount_dead_mount(&host_mp).await;
+                        if let Some(cg) = &cgroup_path {
+                            cgroup::cleanup_mount_cgroup(Path::new(cg));
+                        }
+                        return Err(internal(err));
+                    }
                 }
-                if Self::mount_info(&host_mp)?
+                let mount_fs = match Self::mount_info(&host_mp) {
+                    Ok(fs) => fs,
+                    Err(err) => {
+                        child.kill_and_reap().await;
+                        let _ = force_unmount_dead_mount(&host_mp).await;
+                        if let Some(cg) = &cgroup_path {
+                            cgroup::cleanup_mount_cgroup(Path::new(cg));
+                        }
+                        return Err(err);
+                    }
+                };
+                if mount_fs
                     .as_deref()
                     .map(|fs| matches_driver("fuse", fs))
                     .unwrap_or(false)
-                    && is_mount_healthy(&host_mp)
+                    && is_mount_healthy_async(&host_mp).await
                 {
                     mounted = true;
                     break;
@@ -2348,12 +2544,7 @@ impl Driver {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             if !mounted {
-                reap_child_bounded(
-                    child,
-                    self.degraded.clone(),
-                    format!("DTFS shared FUSE mount timeout for {mount_id}"),
-                )
-                .await;
+                child.kill_and_reap().await;
                 let _ = force_unmount_dead_mount(&host_mp).await;
                 if let Some(cg) = &cgroup_path {
                     cgroup::cleanup_mount_cgroup(Path::new(cg));
@@ -2364,19 +2555,37 @@ impl Driver {
             }
             daemon_pid = Some(pid);
             metrics_addr = Some(listen_http);
-            child_to_reap = Some(child);
+            child_guard = Some(child);
         }
 
-        let entry = Self::mount_entry(&host_mp)?
-            .filter(|e| matches_driver(driver, &e.fstype))
-            .ok_or_else(|| {
-                Status::failed_precondition(format!(
+        let entry = match Self::mount_entry(&host_mp) {
+            Ok(Some(e)) if matches_driver(driver, &e.fstype) => e,
+            Ok(_) => {
+                if let Some(guard) = child_guard.take() {
+                    guard.kill_and_reap().await;
+                }
+                let _ = force_unmount_dead_mount(&host_mp).await;
+                if let Some(cg) = &cgroup_path {
+                    cgroup::cleanup_mount_cgroup(Path::new(cg));
+                }
+                return Err(Status::failed_precondition(format!(
                     "shared {driver} mount did not produce expected mountinfo entry at {}",
                     host_mp.display()
-                ))
-            })?;
+                )));
+            }
+            Err(err) => {
+                if let Some(guard) = child_guard.take() {
+                    guard.kill_and_reap().await;
+                }
+                let _ = force_unmount_dead_mount(&host_mp).await;
+                if let Some(cg) = &cgroup_path {
+                    cgroup::cleanup_mount_cgroup(Path::new(cg));
+                }
+                return Err(err);
+            }
+        };
 
-        let rec = shared_mount::SharedMountRecord {
+        let mut rec = shared_mount::SharedMountRecord {
             mount_id: mount_id.clone(),
             driver: driver.to_owned(),
             mount_key: spec.mount_key,
@@ -2393,20 +2602,48 @@ impl Driver {
             read_bps: spec.read_bps,
             write_bps: spec.write_bps,
             cpu_limit_milli: spec.cpu_limit_milli,
-            cgroup_path,
+            cgroup_path: cgroup_path.clone(),
             max_conn_pool: spec.max_conn_pool,
             exclusive: spec.exclusive,
             server_root,
             staged_paths: BTreeMap::new(),
         };
         {
+            // F-P0-12: Refresh live `staged_paths` from `s.shared_mounts` under `self.state`
+            // (while holding `shared:{mount_id}`) before inserting `stage_key`, so recovery
+            // preserves surviving reservations without overwriting with a stale snapshot.
             let mut s = self.state.lock().await;
-            s.shared_mounts.insert(mount_id.clone(), rec.clone());
-            self.persist(&s)?;
+            let mut live_staged_paths = s
+                .shared_mounts
+                .get(&mount_id)
+                .map(|r| r.staged_paths.clone())
+                .unwrap_or_default();
+            live_staged_paths.insert(stage_key.to_owned(), volume_id.to_owned());
+            rec.staged_paths = live_staged_paths;
+            let prev = s.shared_mounts.insert(mount_id.clone(), rec.clone());
+            if let Err(err) = self.persist(&s) {
+                match prev {
+                    Some(old) => {
+                        s.shared_mounts.insert(mount_id.clone(), old);
+                    }
+                    None => {
+                        s.shared_mounts.remove(&mount_id);
+                    }
+                }
+                drop(s);
+                if let Some(guard) = child_guard.take() {
+                    guard.kill_and_reap().await;
+                }
+                let _ = force_unmount_dead_mount(&host_mp).await;
+                if let Some(cg) = &cgroup_path {
+                    cgroup::cleanup_mount_cgroup(Path::new(cg));
+                }
+                return Err(err);
+            }
         }
         shared_mount::write_mount_descriptor(&self.state_file, &rec);
 
-        if let Some(mut child) = child_to_reap {
+        if let Some(mut child) = child_guard.take().and_then(ChildGuard::disarm) {
             let label = mount_id.clone();
             tokio::spawn(async move {
                 match child.wait().await {
@@ -2422,10 +2659,27 @@ impl Driver {
         Ok(rec)
     }
 
-    /// Tear down a shared host mountpoint once its last staged PVC unstages.
-    async fn maybe_teardown_shared_mount(&self, mount_id: &str) {
+    /// Release an in-progress `staged_paths` reservation for `stage_key` on `mount_id`
+    /// and tear down the shared host mount if no other staged PVCs remain — all under
+    /// a single `shared:{mount_id}` lock (`F-P0-12`, lock order `path:* -> shared:* -> state`).
+    async fn release_shared_stage_reservation(&self, mount_id: &str, stage_key: &str) {
         let shared_lock = self.op_lock(&format!("shared:{mount_id}"));
         let _guard = shared_lock.lock().await;
+        {
+            let mut s = self.state.lock().await;
+            if let Some(shared_rec) = s.shared_mounts.get_mut(mount_id) {
+                if shared_rec.staged_paths.remove(stage_key).is_some() {
+                    shared_mount::write_mount_descriptor(&self.state_file, shared_rec);
+                    let _ = self.persist(&s);
+                }
+            }
+        }
+        self.maybe_teardown_shared_mount_locked(mount_id).await;
+    }
+
+    /// Tear down a shared host mountpoint once its last staged PVC unstages.
+    /// Caller MUST already hold `op_lock("shared:{mount_id}")`.
+    async fn maybe_teardown_shared_mount_locked(&self, mount_id: &str) {
         let rec = {
             let s = self.state.lock().await;
             match s.shared_mounts.get(mount_id) {
@@ -2734,7 +2988,7 @@ impl Driver {
         fs: &str,
         is_bind: bool,
     ) -> Result<(), Status> {
-        if is_mount_dead(path) {
+        if is_mount_dead_async(path).await {
             eprintln!(
                 "dtfs-csi: detected dead {fs} staging mount at {}; lazy-unmounting",
                 path.display()
@@ -2749,7 +3003,7 @@ impl Driver {
         match res {
             Ok(()) => Ok(()),
             Err(err) => {
-                if is_mount_dead(path) {
+                if is_mount_dead_async(path).await {
                     eprintln!(
                         "dtfs-csi: staging mount {} entered dead state during unmount ({err}); lazy-unmounting",
                         path.display()
@@ -2764,7 +3018,7 @@ impl Driver {
         }
     }
     async fn unmount_published_path(path: &Path) -> Result<(), Status> {
-        if is_mount_dead(path) {
+        if is_mount_dead_async(path).await {
             eprintln!(
                 "dtfs-csi: detected dead publish mount at {}; lazy-unmounting",
                 path.display()
@@ -2774,7 +3028,7 @@ impl Driver {
         match Self::command(Command::new("umount").arg(path)).await {
             Ok(()) => Ok(()),
             Err(err) => {
-                if is_mount_dead(path) {
+                if is_mount_dead_async(path).await {
                     eprintln!(
                         "dtfs-csi: publish mount {} entered dead state during unmount ({err}); lazy-unmounting",
                         path.display()
@@ -2880,14 +3134,15 @@ fn mount_entry_from_text(text: &str, path: &Path) -> Result<Option<MountEntry>, 
     let mut matched: Option<MountEntry> = None;
     for line in text.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() <= 5 {
+        if fields.len() <= 6 {
             continue;
         }
         let mount_point = normalize_mount_path_lexical(&decode_mount(fields[4]));
         if mount_point == target {
-            let sep = fields
+            let sep = fields[6..]
                 .iter()
                 .position(|x| *x == "-")
+                .map(|i| 6 + i)
                 .ok_or_else(|| internal("invalid mountinfo"))?;
             let Some(fstype) = fields.get(sep + 1) else {
                 continue;
@@ -2907,12 +3162,484 @@ fn mount_entry_from_text(text: &str, path: &Path) -> Result<Option<MountEntry>, 
 fn mount_info_from_text(text: &str, path: &Path) -> Result<Option<String>, Status> {
     Ok(mount_entry_from_text(text, path)?.map(|entry| entry.fstype))
 }
+
+/// Parse all topmost mount entries from `/proc/self/mountinfo` text (last entry per
+/// normalized mountpoint wins for stacked mounts).
+fn parse_mountinfo_entries(text: &str) -> Vec<MountEntry> {
+    let mut by_mp: BTreeMap<String, MountEntry> = BTreeMap::new();
+    for line in text.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() <= 6 {
+            continue;
+        }
+        let Some(sep) = fields[6..].iter().position(|x| *x == "-").map(|i| 6 + i) else {
+            continue;
+        };
+        let Some(fstype) = fields.get(sep + 1) else {
+            continue;
+        };
+        let mount_point = normalize_mount_path_lexical(&decode_mount(fields[4]));
+        let readonly = fields[5].split(',').any(|opt| opt == "ro");
+        by_mp.insert(
+            mount_point.clone(),
+            MountEntry {
+                dev_id: fields[2].to_owned(),
+                fs_root: decode_mount(fields[3]),
+                mount_point,
+                readonly,
+                fstype: (*fstype).to_owned(),
+            },
+        );
+    }
+    by_mp.into_values().collect()
+}
+
+/// Extract the child volume directory name if `candidate_fs_root` is a direct child
+/// of `shared_fs_root` (e.g. `/` + `/vol-abc` -> `Some("vol-abc")`, or
+/// `/volumes/sc-a` + `/volumes/sc-a/vol-abc` -> `Some("vol-abc")`).
+fn child_volume_under_shared_fs_root(
+    shared_fs_root: &str,
+    candidate_fs_root: &str,
+) -> Option<String> {
+    let base = normalize_mount_path_lexical(shared_fs_root);
+    let cand = normalize_mount_path_lexical(candidate_fs_root);
+    let rel = if base == "/" {
+        cand.strip_prefix('/')?
+    } else {
+        cand.strip_prefix(&base)?.strip_prefix('/')?
+    };
+    if rel.is_empty() || rel.contains('/') {
+        return None;
+    }
+    Some(rel.to_owned())
+}
+
+/// Identify standard kubelet pod publish paths using the exact consecutive component
+/// pattern `pods/<uid>/volumes` or `pods/<uid>/volume-subpaths` so arbitrary ancestor
+/// directories named `pods` never misclassify staging paths (`F-P1-17`).
+fn is_kubelet_publish_path(mount_point: &str) -> bool {
+    let normals: Vec<&std::ffi::OsStr> = Path::new(mount_point)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    normals.windows(3).any(|w| {
+        w[0] == "pods"
+            && !w[1].is_empty()
+            && (w[2] == "volumes" || w[2] == "volume-subpaths")
+    })
+}
+
+/// Identify standard kubelet CSI staging paths (`.../plugins/kubernetes.io/csi/...` or
+/// ending in `globalmount`) so unrelated bind mounts outside kubelet's staging tree are
+/// never adopted into `staged_paths` where `NodeUnstageVolume` would never remove them.
+fn is_kubelet_staging_path(mount_point: &str) -> bool {
+    let normals: Vec<&std::ffi::OsStr> = Path::new(mount_point)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    normals.last().is_some_and(|n| *n == "globalmount")
+        || normals
+            .windows(3)
+            .any(|w| w[0] == "plugins" && w[1] == "kubernetes.io" && w[2] == "csi")
+}
+
+/// Best-effort read of `<state_dir>/mounts/<mount_id>.json` persisted alongside the registry.
+fn load_mount_descriptor(
+    state_file: &Path,
+    mount_id: &str,
+) -> Option<shared_mount::SharedMountRecord> {
+    let path = shared_mount::mount_descriptors_dir(state_file).join(format!("{mount_id}.json"));
+    let body = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// Find all surviving staging bind mounts in `entries` backed by `shared_entry`
+/// (matching `dev_id`, `fstype`, and child `fs_root`, excluding publish mounts,
+/// paths under `shared_root`, and unrelated non-staging bind mounts).
+fn collect_surviving_staged_paths_for_shared(
+    entries: &[MountEntry],
+    shared_root: &Path,
+    shared_entry: &MountEntry,
+    known_mounts: &BTreeMap<String, MountRecord>,
+    descriptor_staged_paths: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for ent in entries {
+        if ent.mount_point == shared_entry.mount_point
+            || Path::new(&ent.mount_point).starts_with(shared_root)
+        {
+            continue;
+        }
+        if ent.dev_id != shared_entry.dev_id || ent.fstype != shared_entry.fstype {
+            continue;
+        }
+        let Some(vol_from_root) =
+            child_volume_under_shared_fs_root(&shared_entry.fs_root, &ent.fs_root)
+        else {
+            continue;
+        };
+        if let Some(known) = known_mounts.get(&ent.mount_point) {
+            if known.kind == "publish" {
+                continue;
+            }
+            out.insert(ent.mount_point.clone(), known.volume_id.clone());
+        } else if !is_kubelet_publish_path(&ent.mount_point) {
+            if let Some(desc_vol) = descriptor_staged_paths.and_then(|m| m.get(&ent.mount_point)) {
+                out.insert(ent.mount_point.clone(), desc_vol.clone());
+            } else if is_kubelet_staging_path(&ent.mount_point) {
+                out.insert(ent.mount_point.clone(), vol_from_root);
+            }
+        }
+    }
+    out
+}
+
+/// Reconcile surviving DTFS shared mounts under `shared_root` and their staged bind mounts
+/// against `state` using `/proc/self/mountinfo` text (`F-P1-17`).
+///
+/// Reconstructs missing `shared_mounts` records, populates `staged_paths` from surviving
+/// bind mounts, and backfills `shared_mount_id` on stage `MountRecord`s so restart
+/// adoption never lets unstaging one PVC tear down a shared mount underneath surviving pods.
+fn reconcile_shared_mounts_from_mountinfo_text(
+    state: &mut Registry,
+    shared_root: &Path,
+    default_cache_root: &Path,
+    state_file: &Path,
+    mountinfo_text: &str,
+) -> bool {
+    let entries = parse_mountinfo_entries(mountinfo_text);
+    let norm_shared_root = PathBuf::from(normalize_mount_path_lexical(
+        &shared_root.to_string_lossy(),
+    ));
+    let mut shared_entries: Vec<(String, MountEntry)> = Vec::new();
+    for ent in &entries {
+        if !is_dtfs(&ent.fstype) {
+            continue;
+        }
+        let mp = Path::new(&ent.mount_point);
+        if mp.parent() == Some(norm_shared_root.as_path()) {
+            if let Some(mid) = mp.file_name().and_then(|n| n.to_str()) {
+                if !mid.is_empty() {
+                    shared_entries.push((mid.to_owned(), ent.clone()));
+                }
+            }
+        }
+    }
+    if shared_entries.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for (mount_id, shared_ent) in &shared_entries {
+        let desc = load_mount_descriptor(state_file, mount_id);
+        let surviving = collect_surviving_staged_paths_for_shared(
+            &entries,
+            &norm_shared_root,
+            shared_ent,
+            &state.mounts,
+            desc.as_ref().map(|d| &d.staged_paths),
+        );
+        if let Some(rec) = state.shared_mounts.get_mut(mount_id) {
+            if rec.dev_id != shared_ent.dev_id {
+                rec.dev_id = shared_ent.dev_id.clone();
+                changed = true;
+            }
+            for (stage_p, vol_id) in &surviving {
+                if !rec.staged_paths.contains_key(stage_p) {
+                    rec.staged_paths.insert(stage_p.clone(), vol_id.clone());
+                    changed = true;
+                }
+            }
+        } else {
+            let mut adopted = desc.unwrap_or_else(|| {
+                let driver = if shared_ent.fstype == "fuse.dtfs" {
+                    "fuse".to_owned()
+                } else {
+                    "kernel".to_owned()
+                };
+                shared_mount::SharedMountRecord {
+                    mount_id: mount_id.clone(),
+                    driver,
+                    mount_key: "default".to_owned(),
+                    host_mountpoint: shared_ent.mount_point.clone(),
+                    dev_id: shared_ent.dev_id.clone(),
+                    daemon_pid: None,
+                    metrics_addr: None,
+                    dtf1_addr: None,
+                    cache_path: default_cache_root
+                        .join(mount_id)
+                        .to_string_lossy()
+                        .into_owned(),
+                    cache_disk_bytes: 0,
+                    cache_memory_bytes: 0,
+                    ram_read_bytes: 0,
+                    ram_write_bytes: 0,
+                    read_bps: None,
+                    write_bps: None,
+                    cpu_limit_milli: None,
+                    cgroup_path: None,
+                    max_conn_pool: 0,
+                    exclusive: false,
+                    server_root: "/volumes".to_owned(),
+                    staged_paths: BTreeMap::new(),
+                }
+            });
+            adopted.host_mountpoint = shared_ent.mount_point.clone();
+            adopted.dev_id = shared_ent.dev_id.clone();
+            // Retain only descriptor staged paths that are still mounted or recorded as stage.
+            adopted.staged_paths.retain(|k, _| {
+                surviving.contains_key(k)
+                    || state.mounts.get(k).is_some_and(|m| m.kind == "stage")
+            });
+            for (stage_p, vol_id) in &surviving {
+                adopted
+                    .staged_paths
+                    .entry(stage_p.clone())
+                    .or_insert_with(|| vol_id.clone());
+            }
+            state.shared_mounts.insert(mount_id.clone(), adopted);
+            changed = true;
+        }
+        for stage_p in surviving.keys() {
+            if let Some(rec) = state.mounts.get_mut(stage_p) {
+                if rec.kind == "stage" && rec.shared_mount_id.is_none() {
+                    rec.shared_mount_id = Some(mount_id.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Read-only lookup of the shared `mount_id` under `shared_root` that backs `stage_entry`
+/// (matching `dev_id`, `fstype`, and child `fs_root`) without mutating registry state.
+fn find_shared_mount_id_for_stage(
+    shared_root: &Path,
+    mountinfo_text: &str,
+    stage_entry: &MountEntry,
+) -> Option<String> {
+    let entries = parse_mountinfo_entries(mountinfo_text);
+    let norm_shared_root = PathBuf::from(normalize_mount_path_lexical(
+        &shared_root.to_string_lossy(),
+    ));
+    for ent in &entries {
+        if !is_dtfs(&ent.fstype) {
+            continue;
+        }
+        let mp = Path::new(&ent.mount_point);
+        if mp.parent() != Some(norm_shared_root.as_path()) {
+            continue;
+        }
+        if ent.dev_id == stage_entry.dev_id
+            && ent.fstype == stage_entry.fstype
+            && child_volume_under_shared_fs_root(&ent.fs_root, &stage_entry.fs_root).is_some()
+        {
+            if let Some(mid) = mp.file_name().and_then(|n| n.to_str()) {
+                if !mid.is_empty() {
+                    return Some(mid.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Match one staging `MountEntry` against active shared host mounts under `shared_root`
+/// (adopting the shared mount + all its surviving `staged_paths` into `state` if missing)
+/// and return the matched `shared_mount_id` (`F-P1-17`).
+fn adopt_shared_mount_for_stage(
+    state: &mut Registry,
+    shared_root: &Path,
+    default_cache_root: &Path,
+    state_file: &Path,
+    mountinfo_text: &str,
+    stage_entry: &MountEntry,
+    stage_key: &str,
+    volume_id: &str,
+) -> Option<String> {
+    reconcile_shared_mounts_from_mountinfo_text(
+        state,
+        shared_root,
+        default_cache_root,
+        state_file,
+        mountinfo_text,
+    );
+    let matched_mid = find_shared_mount_id_for_stage(shared_root, mountinfo_text, stage_entry);
+    if let Some(ref mid) = matched_mid {
+        if let Some(shared_rec) = state.shared_mounts.get_mut(mid) {
+            shared_rec
+                .staged_paths
+                .insert(stage_key.to_owned(), volume_id.to_owned());
+            shared_mount::write_mount_descriptor(state_file, shared_rec);
+        }
+    }
+    matched_mid
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MountHealth {
     Healthy,
     Dead(i32),
     OtherError(i32),
 }
+
+const MOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_BLOCKING_PROBES: usize = 32;
+
+struct InflightProbeEntry {
+    wedged: AtomicBool,
+    completed: AtomicBool,
+    done: tokio::sync::Notify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeAcquireError {
+    /// This specific `path` already has a wedged (timed-out) blocking syscall in flight.
+    WedgedPath,
+    /// Global blocking-probe semaphore saturated by unrelated mounts (never implies this
+    /// unprobed mount is dead!).
+    PoolSaturated,
+}
+
+static INFLIGHT_BLOCKING_PROBES: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<InflightProbeEntry>>>> =
+    OnceLock::new();
+static BLOCKING_PROBE_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn inflight_blocking_probes() -> &'static std::sync::Mutex<HashMap<PathBuf, Arc<InflightProbeEntry>>> {
+    INFLIGHT_BLOCKING_PROBES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn blocking_probe_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    BLOCKING_PROBE_SEMAPHORE
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BLOCKING_PROBES)))
+}
+
+/// Per-path deduplication and bounded concurrency guard for blocking FUSE syscalls
+/// (`stat`, `statfs`, `statvfs`). Held inside the `spawn_blocking` closure so that a
+/// wedged mount never spawns repeated OS threads or exhausts Tokio's blocking pool, while
+/// healthy concurrent probes on the same path wait cleanly up to `timeout` instead of
+/// falsely reporting `MountHealth::Dead` (`F-P1-16`).
+struct InflightProbeGuard {
+    key: PathBuf,
+    entry: Arc<InflightProbeEntry>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for InflightProbeGuard {
+    fn drop(&mut self) {
+        {
+            let mut map = inflight_blocking_probes()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.entry))
+            {
+                map.remove(&self.key);
+            }
+            self.entry.completed.store(true, Ordering::Release);
+        }
+        self.entry.done.notify_waiters();
+    }
+}
+
+async fn acquire_inflight_probe_guard_with_sem(
+    path: &Path,
+    deadline: tokio::time::Instant,
+    sem: &Arc<tokio::sync::Semaphore>,
+) -> Result<InflightProbeGuard, ProbeAcquireError> {
+    let key = PathBuf::from(normalize_mount_path_lexical(&path.to_string_lossy()));
+    loop {
+        let existing = {
+            let map = inflight_blocking_probes()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&key).cloned()
+        };
+        if let Some(existing) = existing {
+            if existing.wedged.load(Ordering::Acquire) {
+                return Err(ProbeAcquireError::WedgedPath);
+            }
+            // Healthy probe currently in flight for this path: register waiter BEFORE
+            // re-checking `completed`/`wedged` (Dekker-ordered with Drop & timeout) and
+            // await completion up to `deadline`.
+            let notified = existing.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if existing.completed.load(Ordering::Acquire) {
+                continue;
+            }
+            if existing.wedged.load(Ordering::Acquire) {
+                return Err(ProbeAcquireError::WedgedPath);
+            }
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                existing.wedged.store(true, Ordering::Release);
+                existing.done.notify_waiters();
+                return Err(ProbeAcquireError::WedgedPath);
+            }
+            match tokio::time::timeout(rem, notified).await {
+                Ok(()) => continue,
+                Err(_) => {
+                    if existing.completed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    existing.wedged.store(true, Ordering::Release);
+                    existing.done.notify_waiters();
+                    return Err(ProbeAcquireError::WedgedPath);
+                }
+            }
+        }
+
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let permit = if rem.is_zero() {
+            match Arc::clone(sem).try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => return Err(ProbeAcquireError::PoolSaturated),
+            }
+        } else {
+            match tokio::time::timeout(rem, Arc::clone(sem).acquire_owned()).await {
+                Ok(Ok(p)) => p,
+                _ => return Err(ProbeAcquireError::PoolSaturated),
+            }
+        };
+
+        let entry = Arc::new(InflightProbeEntry {
+            wedged: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            done: tokio::sync::Notify::new(),
+        });
+        {
+            let mut map = inflight_blocking_probes()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key) {
+                if existing.wedged.load(Ordering::Acquire) {
+                    return Err(ProbeAcquireError::WedgedPath);
+                }
+                // Another healthy probe raced in while we acquired `permit`: release our
+                // permit and loop back to await `existing.done` instead of failing falsely.
+                drop(map);
+                drop(permit);
+                continue;
+            }
+            map.insert(key.clone(), Arc::clone(&entry));
+        }
+        return Ok(InflightProbeGuard {
+            key,
+            entry,
+            _permit: permit,
+        });
+    }
+}
+
 /// Probe a mountpoint with `stat(2)` to detect disconnected/broken FUSE mounts
 /// (`ENOTCONN`, `EIO`, `ESTALE`) without calling `canonicalize()`.
 fn probe_mount_health(path: &Path) -> MountHealth {
@@ -2950,9 +3677,70 @@ fn probe_mount_health(path: &Path) -> MountHealth {
     }
     MountHealth::Healthy
 }
+
+/// Run a blocking mount health probe on Tokio's blocking pool with a bounded timeout,
+/// per-path wedged deduplication, and global concurrency cap (`F-P1-16`).
+/// - Healthy concurrent probes on the same path wait up to `timeout` instead of returning `Dead`.
+/// - Already-wedged paths fail fast with `MountHealth::Dead(ETIMEDOUT)` without spawning threads.
+/// - Global semaphore saturation from *other* wedged mounts returns `MountHealth::OtherError(EAGAIN)`
+///   (never `Dead`) so `is_mount_dead_async` never `umount -l`s an unprobed healthy volume.
+async fn run_blocking_health_probe_with_sem<F>(
+    path: &Path,
+    probe: F,
+    timeout: Duration,
+    sem: &Arc<tokio::sync::Semaphore>,
+) -> MountHealth
+where
+    F: FnOnce() -> MountHealth + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let guard = match acquire_inflight_probe_guard_with_sem(path, deadline, sem).await {
+        Ok(g) => g,
+        Err(ProbeAcquireError::WedgedPath) => return MountHealth::Dead(libc::ETIMEDOUT),
+        Err(ProbeAcquireError::PoolSaturated) => return MountHealth::OtherError(libc::EAGAIN),
+    };
+    let entry = Arc::clone(&guard.entry);
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let handle = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        probe()
+    });
+    match tokio::time::timeout(rem, handle).await {
+        Ok(Ok(health)) => health,
+        Ok(Err(_)) => MountHealth::Dead(libc::EIO),
+        Err(_) => {
+            entry.wedged.store(true, Ordering::Release);
+            entry.done.notify_waiters();
+            MountHealth::Dead(libc::ETIMEDOUT)
+        }
+    }
+}
+
+async fn run_blocking_health_probe<F>(path: &Path, probe: F, timeout: Duration) -> MountHealth
+where
+    F: FnOnce() -> MountHealth + Send + 'static,
+{
+    run_blocking_health_probe_with_sem(path, probe, timeout, blocking_probe_semaphore()).await
+}
+
+async fn probe_mount_health_async(path: &Path) -> MountHealth {
+    let owned = path.to_path_buf();
+    run_blocking_health_probe(path, move || probe_mount_health(&owned), MOUNT_PROBE_TIMEOUT).await
+}
+
+async fn is_mount_healthy_async(path: &Path) -> bool {
+    matches!(probe_mount_health_async(path).await, MountHealth::Healthy)
+}
+
+async fn is_mount_dead_async(path: &Path) -> bool {
+    matches!(probe_mount_health_async(path).await, MountHealth::Dead(_))
+}
+
+#[cfg(test)]
 fn is_mount_healthy(path: &Path) -> bool {
     matches!(probe_mount_health(path), MountHealth::Healthy)
 }
+#[cfg(test)]
 fn is_mount_dead(path: &Path) -> bool {
     matches!(probe_mount_health(path), MountHealth::Dead(_))
 }
@@ -3072,6 +3860,70 @@ fn statvfs_path(path: &Path) -> Result<libc::statvfs, Status> {
     }
     // SAFETY: successful statvfs initialized every field.
     Ok(unsafe { stats.assume_init() })
+}
+
+/// Run blocking `statvfs(3)` on Tokio's blocking pool with a bounded timeout, per-path
+/// wedged deduplication, and global concurrency cap (`F-P1-16`).
+async fn run_blocking_statvfs_with_sem<F>(
+    probe: F,
+    path: &Path,
+    timeout: Duration,
+    sem: &Arc<tokio::sync::Semaphore>,
+) -> Result<libc::statvfs, Status>
+where
+    F: FnOnce() -> Result<libc::statvfs, Status> + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let guard = match acquire_inflight_probe_guard_with_sem(path, deadline, sem).await {
+        Ok(g) => g,
+        Err(ProbeAcquireError::WedgedPath) => {
+            return Err(Status::deadline_exceeded(format!(
+                "statvfs probe already wedged for {}",
+                path.display()
+            )));
+        }
+        Err(ProbeAcquireError::PoolSaturated) => {
+            return Err(Status::deadline_exceeded(format!(
+                "statvfs probe pool saturated while waiting for {}",
+                path.display()
+            )));
+        }
+    };
+    let entry = Arc::clone(&guard.entry);
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let handle = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        probe()
+    });
+    match tokio::time::timeout(rem, handle).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => Err(internal(format!("statvfs worker failed: {err}"))),
+        Err(_) => {
+            entry.wedged.store(true, Ordering::Release);
+            entry.done.notify_waiters();
+            Err(Status::deadline_exceeded(format!(
+                "statvfs timed out after {}s on {}",
+                timeout.as_secs(),
+                path.display()
+            )))
+        }
+    }
+}
+
+async fn run_blocking_statvfs<F>(
+    probe: F,
+    path: &Path,
+    timeout: Duration,
+) -> Result<libc::statvfs, Status>
+where
+    F: FnOnce() -> Result<libc::statvfs, Status> + Send + 'static,
+{
+    run_blocking_statvfs_with_sem(probe, path, timeout, blocking_probe_semaphore()).await
+}
+
+async fn statvfs_path_async(path: &Path) -> Result<libc::statvfs, Status> {
+    let owned = path.to_path_buf();
+    run_blocking_statvfs(move || statvfs_path(&owned), path, MOUNT_PROBE_TIMEOUT).await
 }
 fn decode_mount(s: &str) -> String {
     s.replace("\\040", " ")
@@ -3968,7 +4820,7 @@ impl Driver {
         &self,
         path: &Path,
         driver: &str,
-        fuse_child: Option<tokio::process::Child>,
+        fuse_child: Option<ChildGuard>,
     ) {
         if driver == "bind" {
             if run_bind_unmount(&SystemExec, path).await.is_err() {
@@ -3989,12 +4841,7 @@ impl Driver {
                 let _ = force_unmount_dead_mount(path).await;
             }
             if let Some(child) = fuse_child {
-                reap_child_bounded(
-                    child,
-                    self.degraded.clone(),
-                    format!("DTFS FUSE mount helper rollback for {}", path.display()),
-                )
-                .await;
+                child.kill_and_reap().await;
             }
             if Self::mount_info(path)
                 .ok()
@@ -4061,8 +4908,9 @@ impl Driver {
         if driver == "kernel" {
             self.verify_kernel_node().await?;
         }
-        if let Some(fs) = Self::mount_info(&path)? {
-            if is_dtfs(&fs) && is_mount_dead(&path) {
+        if let Some(stage_entry) = Self::mount_entry(&path)? {
+            let fs = &stage_entry.fstype;
+            if is_dtfs(fs) && is_mount_dead_async(&path).await {
                 // Dead FUSE/DTFS mount (ENOTCONN/EIO/ESTALE): lazy-unmount
                 // cleanly, clear stale state, and fall through to re-stage.
                 eprintln!(
@@ -4082,7 +4930,7 @@ impl Driver {
                         .get(&stage_key)
                         .is_some_and(|m| m.owns_stage(&q.volume_id, root, driver, &params))
                 };
-                if !matches_driver(driver, &fs) {
+                if !matches_driver(driver, fs) {
                     return Err(Status::already_exists(
                         "target mount belongs to a different or unrecorded volume",
                     ));
@@ -4093,9 +4941,33 @@ impl Driver {
                     // survives while the fresh process has no record, and kubelet
                     // re-issues NodeStage (gate17 2026-11-20: AlreadyExists
                     // "different or unrecorded volume" blocked every MountDevice).
-                    // The path is kubelet-unique per PV, so a dtfs mount there can
-                    // only be this volume's.
+                    // F-P1-17: Reconstruct `shared_mount_id` and `staged_paths` from
+                    // `/proc/self/mountinfo` if this staging mount is backed by a shared mount.
+                    let mountinfo_text =
+                        std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                    let matched_mid = self.shared_mount_root.as_ref().and_then(|sroot| {
+                        find_shared_mount_id_for_stage(sroot, &mountinfo_text, &stage_entry)
+                    });
+                    let shared_lock = matched_mid
+                        .as_ref()
+                        .map(|mid| self.op_lock(&format!("shared:{mid}")));
+                    let _shared_guard = match shared_lock.as_ref() {
+                        Some(lock) => Some(lock.lock().await),
+                        None => None,
+                    };
                     let mut s = self.state.lock().await;
+                    let shared_mount_id = self.shared_mount_root.as_ref().and_then(|sroot| {
+                        adopt_shared_mount_for_stage(
+                            &mut s,
+                            sroot,
+                            &self.default_cache_root,
+                            &self.state_file,
+                            &mountinfo_text,
+                            &stage_entry,
+                            &stage_key,
+                            &q.volume_id,
+                        )
+                    });
                     s.mounts.insert(
                         stage_key,
                         MountRecord {
@@ -4105,7 +4977,7 @@ impl Driver {
                             source: root.clone(),
                             readonly: false,
                             kind: "stage".into(),
-                            shared_mount_id: None,
+                            shared_mount_id,
                         },
                     );
                     self.persist(&s)?;
@@ -4131,80 +5003,93 @@ impl Driver {
             return Err(Status::resource_exhausted("node volume limit"));
         }
         std::fs::create_dir_all(&path).map_err(internal)?;
-        let mut fuse_child: Option<tokio::process::Child> = None;
+        let mut fuse_child: Option<ChildGuard> = None;
         let mut shared_mount_id_used: Option<String> = None;
         if let Some(plan) = &bind_plan {
             run_bind_mount(&SystemExec, plan, &path, |target| Self::mount_info(target)).await?;
         } else if self.should_use_shared_mount(driver, &params, &q.volume_id) {
-            let shared = self.ensure_shared_mount(driver, &params).await?;
-            let vol_subdir = PathBuf::from(&shared.host_mountpoint).join(&q.volume_id);
-            let root_ino_for_inval = if driver == "kernel" && shared.exclusive {
-                use std::os::unix::fs::MetadataExt;
-                std::fs::metadata(&shared.host_mountpoint)
-                    .ok()
-                    .map(|m| m.ino())
-            } else {
-                None
-            };
-            // On an exclusive kernel shared mount, the root directory caches its
-            // snapshot (`dir_snapped=true`). Before looking up a Controller-created
-            // or cloned volume subdir for the first time, invalidate ONLY the root
-            // directory inode (`inval_ino <root_ino>`) via `/proc/dtfs-*/coherence`
-            // so newly created subdirs appear immediately while leaving every running
-            // Pod's child volume dcache, page cache, `nocaps`, and `ovl_absent` intact.
-            if let Some(root_ino) = root_ino_for_inval {
-                if let Err(err) =
-                    shared_mount::invalidate_kernel_mount_dir_ino(&shared.dev_id, root_ino, false)
-                {
-                    eprintln!(
-                        "dtfs-csi: warn: failed targeted root dir coherence invalidation for {} (dev={}): {err}",
-                        shared.mount_id, shared.dev_id
-                    );
-                }
-            }
-            let mut found_dir = false;
-            for attempt in 0..100 {
-                if let Ok(meta) = std::fs::symlink_metadata(&vol_subdir) {
-                    if meta.is_dir() && !meta.file_type().is_symlink() {
-                        found_dir = true;
-                        break;
-                    }
-                }
-                if attempt == 5 || attempt == 20 {
-                    if let Some(root_ino) = root_ino_for_inval {
-                        let _ = shared_mount::invalidate_kernel_mount_dir_ino(
-                            &shared.dev_id,
-                            root_ino,
-                            attempt == 20,
+            let shared = self
+                .ensure_shared_mount(driver, &params, &stage_key, &q.volume_id)
+                .await?;
+            let bind_res: Result<(), Status> = async {
+                let vol_subdir = PathBuf::from(&shared.host_mountpoint).join(&q.volume_id);
+                let root_ino_for_inval = if driver == "kernel" && shared.exclusive {
+                    use std::os::unix::fs::MetadataExt;
+                    std::fs::metadata(&shared.host_mountpoint)
+                        .ok()
+                        .map(|m| m.ino())
+                } else {
+                    None
+                };
+                // On an exclusive kernel shared mount, the root directory caches its
+                // snapshot (`dir_snapped=true`). Before looking up a Controller-created
+                // or cloned volume subdir for the first time, invalidate ONLY the root
+                // directory inode (`inval_ino <root_ino>`) via `/proc/dtfs-*/coherence`
+                // so newly created subdirs appear immediately while leaving every running
+                // Pod's child volume dcache, page cache, `nocaps`, and `ovl_absent` intact.
+                if let Some(root_ino) = root_ino_for_inval {
+                    if let Err(err) = shared_mount::invalidate_kernel_mount_dir_ino(
+                        &shared.dev_id,
+                        root_ino,
+                        false,
+                    ) {
+                        eprintln!(
+                            "dtfs-csi: warn: failed targeted root dir coherence invalidation for {} (dev={}): {err}",
+                            shared.mount_id, shared.dev_id
                         );
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut found_dir = false;
+                for attempt in 0..100 {
+                    if let Ok(meta) = std::fs::symlink_metadata(&vol_subdir) {
+                        if meta.is_dir() && !meta.file_type().is_symlink() {
+                            found_dir = true;
+                            break;
+                        }
+                    }
+                    if attempt == 5 || attempt == 20 {
+                        if let Some(root_ino) = root_ino_for_inval {
+                            let _ = shared_mount::invalidate_kernel_mount_dir_ino(
+                                &shared.dev_id,
+                                root_ino,
+                                attempt == 20,
+                            );
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if !found_dir {
+                    return Err(Status::failed_precondition(format!(
+                        "volume directory {} not visible under shared host mount {}",
+                        vol_subdir.display(),
+                        shared.host_mountpoint
+                    )));
+                }
+                Self::command(
+                    Command::new("mount")
+                        .arg("--bind")
+                        .arg(&vol_subdir)
+                        .arg(&path),
+                )
+                .await?;
+                if !Self::mount_info(&path)?
+                    .as_deref()
+                    .map(|fs| matches_driver(driver, fs))
+                    .unwrap_or(false)
+                {
+                    let _ = run_bind_unmount(&SystemExec, &path).await;
+                    return Err(Status::failed_precondition(format!(
+                        "shared {driver} bind mount did not produce expected DTFS mount at {}",
+                        path.display()
+                    )));
+                }
+                Ok(())
             }
-            if !found_dir {
-                return Err(Status::failed_precondition(format!(
-                    "volume directory {} not visible under shared host mount {}",
-                    vol_subdir.display(),
-                    shared.host_mountpoint
-                )));
-            }
-            Self::command(
-                Command::new("mount")
-                    .arg("--bind")
-                    .arg(&vol_subdir)
-                    .arg(&path),
-            )
-            .await?;
-            if !Self::mount_info(&path)?
-                .as_deref()
-                .map(|fs| matches_driver(driver, fs))
-                .unwrap_or(false)
-            {
-                let _ = run_bind_unmount(&SystemExec, &path).await;
-                return Err(Status::failed_precondition(format!(
-                    "shared {driver} bind mount did not produce expected DTFS mount at {}",
-                    path.display()
-                )));
+            .await;
+            if let Err(err) = bind_res {
+                self.release_shared_stage_reservation(&shared.mount_id, &stage_key)
+                    .await;
+                return Err(err);
             }
             shared_mount_id_used = Some(shared.mount_id);
         } else {
@@ -4274,13 +5159,40 @@ impl Driver {
                     ));
                 }
             } else {
-                let mut child = cmd.spawn().map_err(internal)?;
+                let mut child = ChildGuard::new(
+                    cmd.spawn().map_err(internal)?,
+                    self.degraded.clone(),
+                    format!("DTFS FUSE mount helper for {}", path.display()),
+                );
                 let mut mounted = false;
                 for _ in 0..100 {
-                    if let Some(status) = child.try_wait().map_err(internal)? {
-                        return Err(internal(format!("DTFS FUSE mount exited {status}")));
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            child.mark_exited();
+                            return Err(internal(format!("DTFS FUSE mount exited {status}")));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            child.kill_and_reap().await;
+                            let _ = force_unmount_dead_mount(&path).await;
+                            if let Some(base) = params.get("cache_dir") {
+                                cleanup_scoped_fuse_v2_cache_dir(base, &q.volume_id);
+                            }
+                            return Err(internal(err));
+                        }
                     }
-                    if Self::mount_info(&path)?
+                    let mount_fs = match Self::mount_info(&path) {
+                        Ok(fs) => fs,
+                        Err(err) => {
+                            child.kill_and_reap().await;
+                            let _ = force_unmount_dead_mount(&path).await;
+                            if let Some(base) = params.get("cache_dir") {
+                                cleanup_scoped_fuse_v2_cache_dir(base, &q.volume_id);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if mount_fs
                         .as_deref()
                         .map(|fs| matches_driver(driver, fs))
                         .unwrap_or(false)
@@ -4291,12 +5203,7 @@ impl Driver {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 if !mounted {
-                    reap_child_bounded(
-                        child,
-                        self.degraded.clone(),
-                        format!("DTFS FUSE mount helper for {}", path.display()),
-                    )
-                    .await;
+                    child.kill_and_reap().await;
                     // If mount(2) raced right before SIGKILL, clean up the leaked mount.
                     if Self::mount_info(&path)
                         .ok()
@@ -4332,7 +5239,7 @@ impl Driver {
                     self.rollback_stage_mount(&path, rollback_driver, fuse_child)
                         .await;
                     if let Some(mid) = &shared_mount_id_used {
-                        self.maybe_teardown_shared_mount(mid).await;
+                        self.release_shared_stage_reservation(mid, &stage_key).await;
                     } else if let Some(base) = params.get("cache_dir") {
                         cleanup_scoped_fuse_v2_cache_dir(base, &q.volume_id);
                     }
@@ -4354,21 +5261,11 @@ impl Driver {
                     shared_mount_id: shared_mount_id_used.clone(),
                 },
             );
-            if let Some(mid) = &shared_mount_id_used {
-                if let Some(shared_rec) = state.shared_mounts.get_mut(mid) {
-                    shared_rec
-                        .staged_paths
-                        .insert(stage_key.clone(), q.volume_id.clone());
-                    shared_mount::write_mount_descriptor(&self.state_file, shared_rec);
-                }
-            }
+            // Note: for shared mounts, `(stage_key, volume_id)` is already registered in
+            // `state.shared_mounts[mid].staged_paths` atomically inside `ensure_shared_mount()`
+            // while holding `shared:{mid}` (`F-P0-12`).
             if let Err(err) = self.persist(&state) {
                 state.mounts.remove(&stage_key);
-                if let Some(mid) = &shared_mount_id_used {
-                    if let Some(shared_rec) = state.shared_mounts.get_mut(mid) {
-                        shared_rec.staged_paths.remove(&stage_key);
-                    }
-                }
                 drop(state);
                 let rollback_driver = if shared_mount_id_used.is_some() {
                     "bind"
@@ -4378,14 +5275,14 @@ impl Driver {
                 self.rollback_stage_mount(&path, rollback_driver, fuse_child)
                     .await;
                 if let Some(mid) = &shared_mount_id_used {
-                    self.maybe_teardown_shared_mount(mid).await;
+                    self.release_shared_stage_reservation(mid, &stage_key).await;
                 } else if let Some(base) = params.get("cache_dir") {
                     cleanup_scoped_fuse_v2_cache_dir(base, &q.volume_id);
                 }
                 return Err(err);
             }
         }
-        if let Some(mut child) = fuse_child {
+        if let Some(mut child) = fuse_child.take().and_then(ChildGuard::disarm) {
             let mount_label = path.display().to_string();
             let vol_label = q.volume_id;
             tokio::spawn(async move {
@@ -4411,7 +5308,7 @@ impl Driver {
         Ok(())
     }
 
-    async fn node_get_volume_stats_with<F, S>(
+    async fn node_get_volume_stats_with_async<F, S, Fut>(
         &self,
         q: &NodeGetVolumeStatsRequest,
         mount_probe: F,
@@ -4419,7 +5316,8 @@ impl Driver {
     ) -> Result<NodeGetVolumeStatsResponse, Status>
     where
         F: Fn(&Path) -> Result<Option<String>, Status>,
-        S: Fn(&Path) -> Result<libc::statvfs, Status>,
+        S: FnOnce(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = Result<libc::statvfs, Status>>,
     {
         required(&q.volume_id, "volume_id")?;
         // An omitted path is INVALID_ARGUMENT before any lookup (csi-test v5
@@ -4466,11 +5364,26 @@ impl Driver {
         } else if !known_in_state && volume_root(&q.volume_id).is_none() {
             return Err(Status::not_found("volume"));
         }
-        let s = statvfs_probe(&path)?;
+        let s = statvfs_probe(path).await?;
         Ok(NodeGetVolumeStatsResponse {
             usage: statvfs_volume_usage(&s),
             volume_condition: None,
         })
+    }
+
+    #[cfg(test)]
+    async fn node_get_volume_stats_with<F, S>(
+        &self,
+        q: &NodeGetVolumeStatsRequest,
+        mount_probe: F,
+        statvfs_probe: S,
+    ) -> Result<NodeGetVolumeStatsResponse, Status>
+    where
+        F: Fn(&Path) -> Result<Option<String>, Status>,
+        S: Fn(&Path) -> Result<libc::statvfs, Status>,
+    {
+        self.node_get_volume_stats_with_async(q, mount_probe, |p| async move { statvfs_probe(&p) })
+            .await
     }
 }
 
@@ -4551,8 +5464,17 @@ impl node_server::Node for Driver {
             let state = self.state.lock().await;
             state.mounts.get(&stage_key).cloned()
         };
-        if let Some(fs) = Self::mount_info(&path)? {
-            if !is_dtfs(&fs) {
+        let mut shared_to_check = record.as_ref().and_then(|r| r.shared_mount_id.clone());
+        if shared_to_check.is_none() {
+            let state = self.state.lock().await;
+            shared_to_check = state
+                .shared_mounts
+                .iter()
+                .find_map(|(mid, rec)| rec.staged_paths.contains_key(&stage_key).then(|| mid.clone()));
+        }
+        if let Some(stage_entry) = Self::mount_entry(&path)? {
+            let fs = &stage_entry.fstype;
+            if !is_dtfs(fs) {
                 return Err(Status::failed_precondition(
                     "refusing to unmount foreign filesystem",
                 ));
@@ -4560,7 +5482,7 @@ impl node_server::Node for Driver {
             if let Some(ref m) = record {
                 let owns = m.volume_id == q.volume_id
                     && m.kind == "stage"
-                    && matches_driver(&m.driver, &fs);
+                    && matches_driver(&m.driver, fs);
                 if !owns {
                     return Err(Status::failed_precondition(
                         "refusing to unmount foreign or unrecorded filesystem",
@@ -4575,36 +5497,67 @@ impl node_server::Node for Driver {
                         "refusing to unmount protected host bind base",
                     ));
                 }
+                if shared_to_check.is_none() {
+                    if let Some(ref sroot) = self.shared_mount_root {
+                        let mountinfo_text =
+                            std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                        shared_to_check =
+                            find_shared_mount_id_for_stage(sroot, &mountinfo_text, &stage_entry);
+                    }
+                }
                 eprintln!(
                     "dtfs-csi: adopting unrecorded {fs} stage mount at {} for NodeUnstage of {}",
                     path.display(),
                     q.volume_id
                 );
             }
-            let is_bind = record
-                .as_ref()
-                .is_some_and(|r| r.driver == "bind" || r.shared_mount_id.is_some());
-            self.unmount_staged_path(&path, &fs, is_bind).await?;
+            let is_bind = shared_to_check.is_some()
+                || record
+                    .as_ref()
+                    .is_some_and(|r| r.driver == "bind" || r.shared_mount_id.is_some());
+            self.unmount_staged_path(&path, fs, is_bind).await?;
         }
-        let shared_to_check = record.as_ref().and_then(|r| r.shared_mount_id.clone());
-        {
-            let mut state = self.state.lock().await;
-            state.mounts.remove(&stage_key);
-            if let Some(mid) = &shared_to_check {
+        if let Some(mid) = &shared_to_check {
+            // F-P0-12: Serialize `staged_paths` mutation AND potential shared-mount teardown
+            // under `shared:{mid}` while holding `path:{stage_key}` (strict lock hierarchy
+            // `path:* -> shared:* -> self.state`).
+            let shared_lock = self.op_lock(&format!("shared:{mid}"));
+            let _shared_guard = shared_lock.lock().await;
+            {
+                let mut state = self.state.lock().await;
+                if !state.shared_mounts.contains_key(mid) {
+                    if let Some(ref sroot) = self.shared_mount_root {
+                        let mountinfo_text =
+                            std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                        reconcile_shared_mounts_from_mountinfo_text(
+                            &mut state,
+                            sroot,
+                            &self.default_cache_root,
+                            &self.state_file,
+                            &mountinfo_text,
+                        );
+                    }
+                }
+                state.mounts.remove(&stage_key);
                 if let Some(shared_rec) = state.shared_mounts.get_mut(mid) {
                     shared_rec.staged_paths.remove(&stage_key);
                     shared_mount::write_mount_descriptor(&self.state_file, shared_rec);
                 }
+                self.persist(&state)?;
             }
-            self.persist(&state)?;
-        }
-        if let Some(mid) = &shared_to_check {
-            self.maybe_teardown_shared_mount(mid).await;
-        } else if let Some(base) = record
-            .as_ref()
-            .and_then(|r| r.parameters.get("cache_dir"))
-        {
-            cleanup_scoped_fuse_v2_cache_dir(base, &q.volume_id);
+            self.maybe_teardown_shared_mount_locked(mid).await;
+        } else {
+            {
+                let mut state = self.state.lock().await;
+                state.mounts.remove(&stage_key);
+                self.persist(&state)?;
+            }
+            if let Some(base) = record
+                .as_ref()
+                .and_then(|r| r.parameters.get("cache_dir"))
+            {
+                cleanup_scoped_fuse_v2_cache_dir(base, &q.volume_id);
+            }
         }
         Ok(Response::new(NodeUnstageVolumeResponse {}))
     }
@@ -4657,7 +5610,7 @@ impl node_server::Node for Driver {
         // Detect and clear dead (ENOTCONN/EIO/ESTALE) DTFS stage/target mounts
         // before publishing so CI pods never inherit a disconnected FUSE mount.
         if let Some(entry) = Self::mount_entry(&stage)? {
-            if is_dtfs(&entry.fstype) && is_mount_dead(&stage) {
+            if is_dtfs(&entry.fstype) && is_mount_dead_async(&stage).await {
                 eprintln!(
                     "dtfs-csi: NodePublish detected dead {} stage mount at {} for {}; lazy-unmounting to self-heal",
                     entry.fstype,
@@ -4668,7 +5621,7 @@ impl node_server::Node for Driver {
                     .as_deref()
                     .map(is_dtfs)
                     .unwrap_or(false)
-                    && is_mount_dead(&target)
+                    && is_mount_dead_async(&target).await
                 {
                     let _ = force_unmount_dead_mount(&target).await;
                 }
@@ -4698,7 +5651,7 @@ impl node_server::Node for Driver {
                 .as_deref()
                 .map(is_dtfs)
                 .unwrap_or(false)
-                || (!is_mount_healthy(&stage) && is_mount_dead(&stage))
+                || is_mount_dead_async(&stage).await
             {
                 return Err(Status::failed_precondition("volume is not staged"));
             }
@@ -4745,6 +5698,37 @@ impl node_server::Node for Driver {
                         .cloned()
                         .or_else(|| volume_root(&q.volume_id))
                         .unwrap_or_default();
+                    let mountinfo_text =
+                        std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                    eprintln!(
+                        "dtfs-csi: adopting unrecorded {} stage mount at {} during NodePublish of {}",
+                        stage_entry.fstype,
+                        stage.display(),
+                        q.volume_id
+                    );
+                    let matched_mid = self.shared_mount_root.as_ref().and_then(|sroot| {
+                        find_shared_mount_id_for_stage(sroot, &mountinfo_text, &stage_entry)
+                    });
+                    let shared_lock = matched_mid
+                        .as_ref()
+                        .map(|mid| self.op_lock(&format!("shared:{mid}")));
+                    let _shared_guard = match shared_lock.as_ref() {
+                        Some(lock) => Some(lock.lock().await),
+                        None => None,
+                    };
+                    let mut state = self.state.lock().await;
+                    let shared_mount_id = self.shared_mount_root.as_ref().and_then(|sroot| {
+                        adopt_shared_mount_for_stage(
+                            &mut state,
+                            sroot,
+                            &self.default_cache_root,
+                            &self.state_file,
+                            &mountinfo_text,
+                            &stage_entry,
+                            &stage_key,
+                            &q.volume_id,
+                        )
+                    });
                     let adopted = MountRecord {
                         driver: driver.to_owned(),
                         parameters: params,
@@ -4752,15 +5736,8 @@ impl node_server::Node for Driver {
                         source,
                         readonly: false,
                         kind: "stage".into(),
-                        shared_mount_id: None,
+                        shared_mount_id,
                     };
-                    eprintln!(
-                        "dtfs-csi: adopting unrecorded {} stage mount at {} during NodePublish of {}",
-                        stage_entry.fstype,
-                        stage.display(),
-                        q.volume_id
-                    );
-                    let mut state = self.state.lock().await;
                     state.mounts.insert(stage_key.clone(), adopted.clone());
                     self.persist(&state)?;
                     adopted
@@ -4779,7 +5756,7 @@ impl node_server::Node for Driver {
             self.verify_kernel_node().await?;
         }
         if let Some(target_entry) = Self::mount_entry(&target)? {
-            if is_dtfs(&target_entry.fstype) && is_mount_dead(&target) {
+            if is_dtfs(&target_entry.fstype) && is_mount_dead_async(&target).await {
                 eprintln!(
                     "dtfs-csi: NodePublish detected dead {} target mount at {} for {}; lazy-unmounting and re-binding",
                     target_entry.fstype,
@@ -4986,7 +5963,9 @@ impl node_server::Node for Driver {
             }
         }
         let resp = self
-            .node_get_volume_stats_with(&q, Self::mount_info, statvfs_path)
+            .node_get_volume_stats_with_async(&q, Self::mount_info, |p| async move {
+                statvfs_path_async(&p).await
+            })
             .await?;
         Ok(Response::new(resp))
     }
@@ -8009,5 +8988,410 @@ mod tests {
         assert_eq!(clientd_cfg["max_read_bytes_per_sec"], 500_000_000u64);
         assert_eq!(clientd_cfg["max_write_bytes_per_sec"], 262_144_000u64);
         assert_eq!(clientd_cfg["max_rss_bytes"], 2_147_483_648u64);
+    }
+
+    #[tokio::test]
+    async fn f_p0_12_child_guard_kills_and_reaps_on_early_drop_and_reservation_rollback() {
+        // 1. ChildGuard kills & reaps spawned daemon automatically when dropped armed.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap();
+        let degraded = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = ChildGuard::new(child, degraded.clone(), "test early-drop".into());
+        }
+        // Wait briefly for Drop's async reaper task to reap the process.
+        let mut reaped = false;
+        for _ in 0..40 {
+            let status_path = format!("/proc/{pid}/stat");
+            if !Path::new(&status_path).exists() {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            reaped,
+            "F-P0-12: ChildGuard Drop must kill and reap spawned daemon (pid={pid})"
+        );
+        assert!(!degraded.load(Ordering::SeqCst));
+
+        // 2. Reservation rollback (`release_shared_stage_reservation`) removes only the
+        //    failed PVC's stage_key while preserving sibling surviving PVCs.
+        let driver = test_driver("fp0-12-reservation");
+        let mid = "fuse-default-abcdef012345".to_owned();
+        let mut staged = BTreeMap::new();
+        staged.insert("/var/stage/pvc-live".to_owned(), "vol-live".to_owned());
+        staged.insert("/var/stage/pvc-failing".to_owned(), "vol-failing".to_owned());
+        {
+            let mut s = driver.state.lock().await;
+            s.shared_mounts.insert(
+                mid.clone(),
+                shared_mount::SharedMountRecord {
+                    mount_id: mid.clone(),
+                    driver: "fuse".into(),
+                    mount_key: "default".into(),
+                    host_mountpoint: "/tmp/nonexistent-shared-mp-fp0-12".into(),
+                    dev_id: "0:99".into(),
+                    daemon_pid: None,
+                    metrics_addr: None,
+                    dtf1_addr: None,
+                    cache_path: "/tmp/cache-fp0-12".into(),
+                    cache_disk_bytes: 0,
+                    cache_memory_bytes: 0,
+                    ram_read_bytes: 0,
+                    ram_write_bytes: 0,
+                    read_bps: None,
+                    write_bps: None,
+                    cpu_limit_milli: None,
+                    cgroup_path: None,
+                    max_conn_pool: 4,
+                    exclusive: false,
+                    server_root: "/volumes".into(),
+                    staged_paths: staged,
+                },
+            );
+            driver.persist(&s).unwrap();
+        }
+        driver
+            .release_shared_stage_reservation(&mid, "/var/stage/pvc-failing")
+            .await;
+        {
+            let s = driver.state.lock().await;
+            let rec = s
+                .shared_mounts
+                .get(&mid)
+                .expect("shared mount must survive while sibling PVC remains staged");
+            assert!(!rec.staged_paths.contains_key("/var/stage/pvc-failing"));
+            assert_eq!(
+                rec.staged_paths.get("/var/stage/pvc-live").map(String::as_str),
+                Some("vol-live")
+            );
+        }
+        // Releasing the last remaining staged PVC tears down & removes the shared mount record.
+        driver
+            .release_shared_stage_reservation(&mid, "/var/stage/pvc-live")
+            .await;
+        assert!(
+            !driver.state.lock().await.shared_mounts.contains_key(&mid),
+            "releasing the final reservation must clean up the shared mount record"
+        );
+    }
+
+    #[tokio::test]
+    async fn f_p1_16_async_mount_health_and_statvfs_probes_isolate_blocking_with_timeout() {
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-csi-fp1-16-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert!(is_mount_healthy_async(&root).await);
+        assert!(!is_mount_dead_async(&root).await);
+        assert!(!is_mount_healthy_async(&root.join("missing")).await);
+        assert!(!is_mount_dead_async(&root.join("missing")).await);
+        assert!(statvfs_path_async(&root).await.is_ok());
+
+        // (a) Concurrent healthy statvfs (~50ms) + health check on the SAME path must wait
+        //     cleanly and report Healthy (`is_mount_dead_async == false`), NEVER false Dead!
+        let concurrent_path = root.join("healthy-concurrent");
+        std::fs::create_dir_all(&concurrent_path).unwrap();
+        let cp1 = concurrent_path.clone();
+        let slow_statvfs = tokio::spawn(async move {
+            let p_clone = cp1.clone();
+            run_blocking_statvfs(
+                move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    statvfs_path(&p_clone)
+                },
+                &cp1,
+                Duration::from_secs(2),
+            )
+            .await
+        });
+        // Give `slow_statvfs` a brief head start so it holds the in-flight entry for `concurrent_path`.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !is_mount_dead_async(&concurrent_path).await,
+            "F-P1-16: concurrent healthy statvfs must NOT cause is_mount_dead_async to return true"
+        );
+        assert!(
+            is_mount_healthy_async(&concurrent_path).await,
+            "F-P1-16: concurrent healthy probe must wait and return Healthy"
+        );
+        assert!(slow_statvfs.await.unwrap().is_ok());
+
+        // (b) Simulate a truly wedged FUSE mount (> timeout): bounded timeout marks `wedged = true`
+        //     and returns `MountHealth::Dead(ETIMEDOUT)`, and subsequent probes fail fast without
+        //     spawning another OS thread (`F-P1-16`)!
+        let wedged_health_path = root.join("wedged-health");
+        let wedged_calls = Arc::new(AtomicU64::new(0));
+        let wc1 = Arc::clone(&wedged_calls);
+        let started = std::time::Instant::now();
+        let health = run_blocking_health_probe(
+            &wedged_health_path,
+            move || {
+                wc1.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                MountHealth::Healthy
+            },
+            Duration::from_millis(40),
+        )
+        .await;
+        assert_eq!(health, MountHealth::Dead(libc::ETIMEDOUT));
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(wedged_calls.load(Ordering::SeqCst), 1);
+
+        // Second probe on the same wedged path (even with a 5s timeout) MUST return
+        // `Dead(ETIMEDOUT)` instantaneously without executing its closure!
+        let wc2 = Arc::clone(&wedged_calls);
+        let dedup_started = std::time::Instant::now();
+        let dedup_health = run_blocking_health_probe(
+            &wedged_health_path,
+            move || {
+                wc2.fetch_add(1, Ordering::SeqCst);
+                MountHealth::Healthy
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(dedup_health, MountHealth::Dead(libc::ETIMEDOUT));
+        assert!(
+            dedup_started.elapsed() < Duration::from_millis(50),
+            "F-P1-16: duplicate probe on wedged path must fail immediately without waiting"
+        );
+        assert_eq!(
+            wedged_calls.load(Ordering::SeqCst),
+            1,
+            "F-P1-16: duplicate probe on wedged path must NOT spawn another blocking thread"
+        );
+
+        // Concurrent statvfs on the SAME wedged path must also deduplicate immediately!
+        let stat_dedup_err = match run_blocking_statvfs(
+            || Err(internal("should not run")),
+            &wedged_health_path,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected deduped deadline_exceeded"),
+            Err(e) => e,
+        };
+        assert_eq!(stat_dedup_err.code(), tonic::Code::DeadlineExceeded);
+
+        // (c) Global semaphore exhaustion from *other* unrelated wedged mounts MUST return
+        //     `MountHealth::OtherError(EAGAIN)` (`!matches!(..., Dead(_))`), NEVER `Dead`!
+        let small_sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let _p1 = Arc::clone(&small_sem).try_acquire_owned().unwrap();
+        let _p2 = Arc::clone(&small_sem).try_acquire_owned().unwrap();
+        let healthy_unprobed = root.join("unprobed-healthy-under-saturation");
+        let sat_health = run_blocking_health_probe_with_sem(
+            &healthy_unprobed,
+            || MountHealth::Healthy,
+            Duration::from_millis(30),
+            &small_sem,
+        )
+        .await;
+        assert_eq!(
+            sat_health,
+            MountHealth::OtherError(libc::EAGAIN),
+            "F-P1-16: semaphore saturation must return OtherError(EAGAIN), NEVER Dead"
+        );
+        assert!(!matches!(sat_health, MountHealth::Dead(_)));
+        drop((_p1, _p2));
+
+        // Simulate a hung `statvfs` on a distinct path: bounded timeout returns DeadlineExceeded!
+        let wedged_stat_path = root.join("wedged-statvfs");
+        let started = std::time::Instant::now();
+        let stat_err = match run_blocking_statvfs(
+            || {
+                std::thread::sleep(Duration::from_millis(250));
+                Err(internal("unreachable"))
+            },
+            &wedged_stat_path,
+            Duration::from_millis(40),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected statvfs timeout error"),
+            Err(e) => e,
+        };
+        assert_eq!(stat_err.code(), tonic::Code::DeadlineExceeded);
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        // Wait for the simulated wedged syscalls to return and verify path lock releases cleanly.
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        let recovered = run_blocking_health_probe(
+            &wedged_health_path,
+            || MountHealth::Healthy,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(recovered, MountHealth::Healthy);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f_p1_17_restart_mountinfo_adoption_reconstructs_shared_mount_id_and_staged_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-csi-fp1-17-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state_file = root.join("registry.json");
+        let shared_root = Path::new("/var/lib/dtfs/shared");
+        let cache_root = Path::new("/var/lib/dtfs/csi-cache");
+
+        let mountinfo = "\
+101 28 0:150 / /var/lib/dtfs/shared/fuse-default-aabbccddeeff rw,relatime shared:40 - fuse.dtfs dtfs rw
+102 28 0:150 /vol-surviving1 /var/lib/kubelet/plugins/kubernetes.io/csi/csi.dtfs.io/pv-a/globalmount rw,relatime shared:40 - fuse.dtfs dtfs rw
+103 28 0:150 /vol-surviving1 /var/lib/kubelet/pods/pod-uid-1/volumes/kubernetes.io~csi/pv-a/mount rw,relatime shared:40 - fuse.dtfs dtfs rw
+104 28 0:150 /vol-surviving2 /var/lib/kubelet/plugins/kubernetes.io/csi/csi.dtfs.io/pv-b/globalmount rw,relatime shared:40 - fuse.dtfs dtfs rw
+105 28 0:150 /vol-surviving1 /var/lib/kubelet/pods/pod-uid-1/volume-subpaths/pv-a/c/0 rw,relatime shared:40 - fuse.dtfs dtfs rw
+106 28 0:150 /vol-surviving1 /mnt/manual-bind-outside-kubelet rw,relatime shared:40 - fuse.dtfs dtfs rw
+";
+
+        // Verify exact kubelet publish-path classification (pods/<uid>/volumes & volume-subpaths
+        // only — NOT arbitrary ancestor `pods` + later `volumes` or staging paths).
+        assert!(is_kubelet_publish_path(
+            "/var/lib/kubelet/pods/pod-uid-1/volumes/kubernetes.io~csi/pv-a/mount"
+        ));
+        assert!(is_kubelet_publish_path(
+            "/data/kubelet/pods/pod-uid-1/volume-subpaths/pv-a/c/0"
+        ));
+        assert!(!is_kubelet_publish_path(
+            "/data/pods/team-a/plugins/kubernetes.io/csi/csi.dtfs.io/pv-a/globalmount"
+        ));
+        assert!(!is_kubelet_publish_path(
+            "/mnt/pods/cluster-a/nested/volumes/not-a-pod-uid"
+        ));
+
+        // 1. Completely empty state.json after restart: must adopt shared mount + ONLY the two
+        //    staging paths (excluding kubelet pod publish/subpath mounts AND arbitrary non-staging binds!).
+        let mut state = Registry::default();
+        // Pre-populate one incomplete stage record with `shared_mount_id: None` to verify backfill.
+        state.mounts.insert(
+            "/var/lib/kubelet/plugins/kubernetes.io/csi/csi.dtfs.io/pv-a/globalmount".into(),
+            MountRecord {
+                driver: "fuse".into(),
+                parameters: BTreeMap::new(),
+                volume_id: "vol-surviving1".into(),
+                source: "/volumes/vol-surviving1".into(),
+                readonly: false,
+                kind: "stage".into(),
+                shared_mount_id: None,
+            },
+        );
+
+        assert!(reconcile_shared_mounts_from_mountinfo_text(
+            &mut state,
+            shared_root,
+            cache_root,
+            &state_file,
+            mountinfo,
+        ));
+
+        let mid = "fuse-default-aabbccddeeff";
+        let shared_rec = state
+            .shared_mounts
+            .get(mid)
+            .expect("F-P1-17: shared mount must be adopted from mountinfo");
+        assert_eq!(shared_rec.dev_id, "0:150");
+        assert_eq!(shared_rec.staged_paths.len(), 2);
+        assert_eq!(
+            shared_rec
+                .staged_paths
+                .get("/var/lib/kubelet/plugins/kubernetes.io/csi/csi.dtfs.io/pv-a/globalmount")
+                .map(String::as_str),
+            Some("vol-surviving1")
+        );
+        assert_eq!(
+            shared_rec
+                .staged_paths
+                .get("/var/lib/kubelet/plugins/kubernetes.io/csi/csi.dtfs.io/pv-b/globalmount")
+                .map(String::as_str),
+            Some("vol-surviving2")
+        );
+        assert!(
+            !shared_rec
+                .staged_paths
+                .contains_key("/var/lib/kubelet/pods/pod-uid-1/volumes/kubernetes.io~csi/pv-a/mount"),
+            "kubelet pod publish mount must NOT pollute shared_rec.staged_paths"
+        );
+        assert!(
+            !shared_rec
+                .staged_paths
+                .contains_key("/var/lib/kubelet/pods/pod-uid-1/volume-subpaths/pv-a/c/0"),
+            "kubelet volume-subpaths mount must NOT pollute shared_rec.staged_paths"
+        );
+        assert!(
+            !shared_rec
+                .staged_paths
+                .contains_key("/mnt/manual-bind-outside-kubelet"),
+            "arbitrary non-staging bind mount must NOT pollute shared_rec.staged_paths"
+        );
+        assert_eq!(
+            state
+                .mounts
+                .get("/var/lib/kubelet/plugins/kubernetes.io/csi/csi.dtfs.io/pv-a/globalmount")
+                .and_then(|m| m.shared_mount_id.as_deref()),
+            Some(mid),
+            "F-P1-17: existing stage record must have shared_mount_id reconstructed"
+        );
+
+        // 2. Runtime adoption for a newly discovered stage path matches `mid` and preserves
+        //    existing surviving staged_paths so unstaging one PVC never tears down underneath pods.
+        let stage_entry_b = mount_entry_from_text(
+            mountinfo,
+            Path::new("/var/lib/kubelet/plugins/kubernetes.io/csi/csi.dtfs.io/pv-b/globalmount"),
+        )
+        .unwrap()
+        .unwrap();
+        let matched = adopt_shared_mount_for_stage(
+            &mut state,
+            shared_root,
+            cache_root,
+            &state_file,
+            mountinfo,
+            &stage_entry_b,
+            "/var/lib/kubelet/plugins/kubernetes.io/csi/csi.dtfs.io/pv-b/globalmount",
+            "vol-surviving2",
+        );
+        assert_eq!(matched.as_deref(), Some(mid));
+        assert_eq!(state.shared_mounts[mid].staged_paths.len(), 2);
+
+        // 3. `with_default_cache_root` updates adopted shared-mount default cache paths even if
+        //    called AFTER `with_shared_mount_root`.
+        let driver = test_driver("fp1-17-cache-root-order")
+            .with_shared_mount_root(PathBuf::from("/var/lib/dtfs/shared"))
+            .unwrap();
+        {
+            let mut s = driver.state.try_lock().unwrap();
+            let mut adopted = state.shared_mounts[mid].clone();
+            adopted.cache_path = driver
+                .default_cache_root
+                .join(mid)
+                .to_string_lossy()
+                .into_owned();
+            s.shared_mounts.insert(mid.to_owned(), adopted);
+            driver.persist(&s).unwrap();
+        }
+        let custom_cache_root = PathBuf::from("/data/custom-dtfs-cache");
+        let driver = driver
+            .with_default_cache_root(custom_cache_root.clone())
+            .unwrap();
+        let s = driver.state.try_lock().unwrap();
+        assert_eq!(
+            s.shared_mounts[mid].cache_path,
+            custom_cache_root.join(mid).to_string_lossy()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

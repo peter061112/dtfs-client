@@ -1,6 +1,6 @@
 # DTFS Client (`dtfs-client`) — Open-Source Kernel & FUSE v2 Client for High-Intensity CI, Bazel & 10B-Scale Workloads
 
-> **Open-Source Client Repository (`dtfs-client`, `0.3.0-dev`)** · Contains the open-source DTFS Linux 6.8+ kernel client (`dtfs.ko`), FUSE v2/v1 userspace client (`dtfs-fuse`), Direct-S3/BOS data daemon (`dtfs-clientd`), CLI (`dtfs`), Kubernetes CSI v1.9 driver (`dtfs-csi`), Git mirror accelerator, and zero-copy local all-in-one server integration (`include/dtfs_local_server.h` + `kernel/dtfs_local_transport.h` + `artifacts/local-server-manifest.json`).
+> **Open-Source Client Repository (`dtfs-client`, `0.3.0`)** · Contains the open-source DTFS Linux 6.8+ kernel client (`dtfs.ko`), FUSE v2/v1 userspace client (`dtfs-fuse`), Direct-S3/BOS data daemon (`dtfs-clientd`), CLI (`dtfs`), Kubernetes CSI v1.9 driver (`dtfs-csi`), Git mirror accelerator, and zero-copy local all-in-one server integration (`include/dtfs_local_server.h` + `kernel/dtfs_local_transport.h` + `artifacts/local-server-manifest.json`).
 
 **DTFS** (**Distributed Turbo Filesystem**) is a high-performance distributed
 filesystem built in **Rust** and **Linux C kernel modules** (Linux 6.8+),

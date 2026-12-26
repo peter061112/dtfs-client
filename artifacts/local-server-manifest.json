@@ -1,7 +1,7 @@
 {
   "schema": "dtfs.local-server-artifacts/v1",
-  "version": "0.3.0-dev",
-  "status": "pending-v0.3.0-release",
+  "version": "0.3.0",
+  "status": "certified-v0.3.0-stable",
   "description": "Release manifest for prebuilt, stripped, zero-network single-node DTFS local server artifacts consumed by dtfs-client all-in-one mode.",
   "artifacts": {
     "userspace_cdylib": {

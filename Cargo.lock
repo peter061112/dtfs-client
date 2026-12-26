@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-cli"
-version = "0.3.0-dev"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "dtfs-client",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-client"
-version = "0.3.0-dev"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-clientd"
-version = "0.3.0-dev"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "dtfs-proto-types",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-csi"
-version = "0.3.0-dev"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "h2",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-fuse"
-version = "0.3.0-dev"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-gitcache"
-version = "0.3.0-dev"
+version = "0.3.0"
 dependencies = [
  "libc",
  "reqwest",
@@ -377,14 +377,14 @@ dependencies = [
 
 [[package]]
 name = "dtfs-gitworktree"
-version = "0.3.0-dev"
+version = "0.3.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "dtfs-proto-types"
-version = "0.3.0-dev"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",

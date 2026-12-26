@@ -1,6 +1,6 @@
 # DTFS 客户端（`dtfs-client`）— 面向高强度 CI、Bazel 与百亿小文件的开源高性能客户端
 
-> **开源客户端仓库（`dtfs-client`，`0.3.0-dev`）** · 仅包含 DTFS 开源客户端功能代码：Linux 6.8+ 内核客户端（`dtfs.ko`）、FUSE v2/v1 用户态客户端（`dtfs-fuse`）、Direct-S3/BOS 旁路引擎（`dtfs-clientd`）、命令行工具（`dtfs`）、Kubernetes CSI v1.9 驱动（`dtfs-csi`）、Git 镜像加速器，以及单点本地一体模式零拷贝 ABI 契约（`include/dtfs_local_server.h`、`kernel/dtfs_local_transport.h`、`artifacts/local-server-manifest.json`）。
+> **开源客户端仓库（`dtfs-client`，`0.3.0`）** · 仅包含 DTFS 开源客户端功能代码：Linux 6.8+ 内核客户端（`dtfs.ko`）、FUSE v2/v1 用户态客户端（`dtfs-fuse`）、Direct-S3/BOS 旁路引擎（`dtfs-clientd`）、命令行工具（`dtfs`）、Kubernetes CSI v1.9 驱动（`dtfs-csi`）、Git 镜像加速器，以及单点本地一体模式零拷贝 ABI 契约（`include/dtfs_local_server.h`、`kernel/dtfs_local_transport.h`、`artifacts/local-server-manifest.json`）。
 
 **DTFS**（**Distributed Turbo Filesystem**，分布式极速文件系统）是采用 **Rust** 与 **Linux C 内核模块**（Linux 6.8+）构建的高性能分布式文件系统，面向高并发 CI/CD 构建、大规模 Monorepo、百亿级小文件冷数据以及基于 S3 兼容对象存储的弹性计算节点。
 

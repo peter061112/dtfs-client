@@ -150,6 +150,11 @@ impl Objects {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            // `Objects` runs on a single-threaded `block_on()` runtime that cannot poll
+            // idle keep-alive sockets between calls; disable idle pooling so half-closed
+            // peer sockets (e.g. MinIO closing after 412 without `Connection: close`)
+            // are never reused into EPIPE (`S3 transport failure`).
+            .pool_max_idle_per_host(0)
             .timeout(Duration::from_secs(timeout));
         if let Some(path) = cfg.ca_file {
             let cert = reqwest::Certificate::from_pem(&read_ca(&path)?)
@@ -223,6 +228,7 @@ impl Objects {
             if status != StatusCode::OK
                 && !(method == Method::PUT && matches!(status.as_u16(), 201 | 204))
             {
+                super::drain_small_response_body(resp).await;
                 let errno = match status.as_u16() {
                     401 | 403 => libc::EACCES,
                     404 => libc::ENOENT,
@@ -509,5 +515,129 @@ mod tests {
         );
         assert_eq!(store.writable().unwrap_err().code, libc::ESTALE);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn p0_412_peer_close_without_connection_close_never_triggers_stale_keepalive_epipe() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{Shutdown, TcpListener};
+
+        // Reproduces MinIO's exact conditional-PUT 412 behavior: sends HTTP 412 with a 418-byte
+        // body and NO `Connection: close` header, then immediately closes the TCP socket.
+        // Without `.pool_max_idle_per_host(0)` + draining non-2xx bodies, the next `block_on()`
+        // call reuses the half-closed socket from hyper's idle pool and fails with EPIPE.
+        const ITERS: usize = 20;
+        let body_412 = vec![b'X'; 418];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let body_412_srv = body_412.clone();
+        let server = std::thread::spawn(move || {
+            // 3 initial probe_conditions() requests (200, 412, 412) + ITERS * (412, 200).
+            let mut plan: Vec<u16> = vec![200, 412, 412];
+            for _ in 0..ITERS {
+                plan.push(412);
+                plan.push(200);
+            }
+            for code in plan {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut header = String::new();
+                while !header.ends_with("\r\n\r\n") {
+                    let n = reader.read_line(&mut header).unwrap();
+                    assert!(n > 0, "unexpected EOF while reading HTTP request headers");
+                }
+                let lower = header.to_ascii_lowercase();
+                let content_len: usize = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .unwrap_or("0")
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let mut req_body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut req_body).unwrap();
+                }
+                if code == 412 {
+                    // Omit `Connection: close` and immediately close the socket after writing.
+                    let resp_hdr = format!(
+                        "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n",
+                        body_412_srv.len()
+                    );
+                    stream.write_all(resp_hdr.as_bytes()).unwrap();
+                    stream.write_all(&body_412_srv).unwrap();
+                    stream.flush().unwrap();
+                    let _ = stream.shutdown(Shutdown::Both);
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 0\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-worker-412-keepalive-{}-{}",
+            std::process::id(),
+            dtfs_proto_types::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds_path = dir.join("creds.json");
+        let cfg_path = dir.join("settings.json");
+        for (p, content) in [
+            (
+                &creds_path,
+                serde_json::json!({"access_key": "fixture", "secret_key": "fixture"}).to_string(),
+            ),
+            (
+                &cfg_path,
+                serde_json::json!({
+                    "endpoint": format!("http://{addr}"),
+                    "region": "us-east-1",
+                    "bucket": "sample",
+                    "prefix": "work",
+                    "credentials_file": creds_path,
+                    "allow_http": true,
+                    "timeout_secs": 5
+                })
+                .to_string(),
+            ),
+        ] {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(p)
+                .unwrap();
+            f.write_all(content.as_bytes()).unwrap();
+        }
+
+        let store = Objects::connect(&cfg_path)
+            .expect("Objects::connect probe_conditions must succeed despite 412 peer close");
+        for i in 0..ITERS {
+            let key = format!("worker-v1/test-{i}");
+            let err = store
+                .request(&key, Some(Bytes::from_static(b"reject")), Some("*"), 0)
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                libc::EEXIST,
+                "iteration {i}: 412 must map to EEXIST, not S3 transport failure ({err})"
+            );
+            let (_, etag) = store
+                .request(&key, Some(Bytes::from_static(b"ok")), None, 0)
+                .unwrap_or_else(|e| {
+                    panic!("iteration {i}: immediate follow-up PUT must succeed without stale keep-alive EPIPE, got {e}")
+                });
+            assert_eq!(etag.as_deref(), Some("\"v1\""));
+        }
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

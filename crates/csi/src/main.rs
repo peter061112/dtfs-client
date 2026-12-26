@@ -129,17 +129,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         driver = driver.with_enabled_drivers(list)?;
     }
-    if let Some(raw_shared) = std::env::var("DTFS_CSI_SHARED_MOUNT_ROOT")
-        .ok()
-        .filter(|value| !value.is_empty())
-    {
-        driver = driver.with_shared_mount_root(PathBuf::from(raw_shared))?;
-    }
     if let Some(raw_cache_root) = std::env::var("DTFS_CSI_DEFAULT_CACHE_ROOT")
         .ok()
         .filter(|value| !value.is_empty())
     {
         driver = driver.with_default_cache_root(PathBuf::from(raw_cache_root))?;
+    }
+    if let Some(raw_shared) = std::env::var("DTFS_CSI_SHARED_MOUNT_ROOT")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        driver = driver.with_shared_mount_root(PathBuf::from(raw_shared))?;
     }
     if let Some(raw_clientd) = std::env::var("DTFS_CLIENTD_BINARY")
         .ok()

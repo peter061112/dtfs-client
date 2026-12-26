@@ -1488,6 +1488,10 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                                                 since_seq = reply.coherence_seq;
                                             }
                                         }
+                                        Err(HttpCallError::HttpStatus(401 | 403, _)) => {
+                                            st_target.on_auth_revoked();
+                                            return;
+                                        }
                                         Err(_) => {
                                             had_disconnect = true;
                                             if run_until_shutdown(
@@ -1561,6 +1565,10 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                                 if let Some(reply) = rereg {
                                     since_seq = reply.coherence_seq;
                                 }
+                            }
+                            Err(HttpCallError::HttpStatus(401 | 403, _)) => {
+                                st_target.on_auth_revoked();
+                                return;
                             }
                             Err(_) => {
                                 had_disconnect = true;
@@ -1687,9 +1695,10 @@ pub fn spawn_coherence_tasks<T: CoherenceTarget>(
                         wait
                     }
                     Err(HttpCallError::HttpStatus(401 | 403, _)) => {
-                        // PAT/token revoked or unauthorized: fence mount with EACCES immediately.
+                        // PAT/token revoked or unauthorized: fence mount with EACCES immediately
+                        // and terminate the stream/poll task cleanly (F-P2-23: never busy-loop).
                         st_target.on_auth_revoked();
-                        break;
+                        return;
                     }
                     Err(HttpCallError::Unsupported(_)) => {
                         st_target.fence_positive_lease();
@@ -1788,6 +1797,7 @@ mod tests {
         epoch: AtomicU64,
         verified_frames: AtomicU64,
         positive_fences: AtomicU64,
+        auth_revoked_calls: AtomicU64,
         metrics: Arc<FuseV2Metrics>,
         log: StdMutex<Vec<String>>,
     }
@@ -1799,6 +1809,7 @@ mod tests {
                 epoch: AtomicU64::new(0),
                 verified_frames: AtomicU64::new(0),
                 positive_fences: AtomicU64::new(0),
+                auth_revoked_calls: AtomicU64::new(0),
                 metrics: Arc::new(FuseV2Metrics::new()),
                 log: StdMutex::new(Vec::new()),
             }
@@ -1817,6 +1828,11 @@ mod tests {
 
         fn fence_positive_lease(&self) {
             self.positive_fences.fetch_add(1, Ordering::Release);
+        }
+
+        fn on_auth_revoked(&self) {
+            self.auth_revoked_calls.fetch_add(1, Ordering::Release);
+            self.log.lock().unwrap().push("auth_revoked".to_owned());
         }
 
         fn coherence_mode(&self) -> CoherenceMode {
@@ -3833,6 +3849,72 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
         }
         assert_eq!(target.metrics.coherence_stream_connected.load(Ordering::Acquire), 0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn f_p2_23_events_poll_fallback_401_403_exits_without_busy_loop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let events_hits = Arc::new(AtomicU64::new(0));
+        let eh_srv = Arc::clone(&events_hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let eh = Arc::clone(&eh_srv);
+                tokio::spawn(async move {
+                    let Some((method, raw_path, _body)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    let path = raw_path.split('?').next().unwrap_or("");
+                    if method == "GET" && path == COHERENCE_EVENTS_PATH {
+                        eh.fetch_add(1, Ordering::AcqRel);
+                        write_json_resp(&mut sock, "401 Unauthorized", r#"{"error":"revoked"}"#)
+                            .await;
+                    } else {
+                        write_json_resp(&mut sock, "401 Unauthorized", r#"{"error":"revoked"}"#)
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cfg = CoherenceClientConfig {
+            control_base_url: base,
+            // Empty stream_base_url enters the `/events` poll fallback directly.
+            stream_base_url: String::new(),
+            token: "revoked-tok".to_owned(),
+            mount_id: 923,
+            root_ino: 1,
+            wants_single_writer: true,
+            lease_ttl_secs: 60,
+            heartbeat_interval_override: Some(Duration::from_secs(30)),
+        };
+        let client = Arc::new(CoherenceClient::new(cfg).unwrap());
+        let target = Arc::new(MockTarget::new(CoherenceMode::SingleWriter));
+
+        let (_tx, rx) = watch::channel(false);
+        let mut tasks = spawn_coherence_tasks(client, Arc::clone(&target), 1, 1, false, rx);
+        // Task index 1 is the stream/events poll task; it MUST terminate cleanly after 1 401!
+        let poll_task = tasks.remove(1);
+        tokio::time::timeout(Duration::from_secs(2), poll_task)
+            .await
+            .expect("F-P2-23: /events poll fallback task must exit cleanly on 401 instead of busy-looping")
+            .unwrap();
+        assert_eq!(
+            events_hits.load(Ordering::Acquire),
+            1,
+            "F-P2-23: /events poll must stop after the first 401 instead of spinning"
+        );
+        assert!(target.auth_revoked_calls.load(Ordering::Acquire) >= 1);
+
+        for t in tasks {
+            t.abort();
+        }
         srv.abort();
     }
 }

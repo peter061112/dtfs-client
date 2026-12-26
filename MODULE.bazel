@@ -1,6 +1,6 @@
 module(
     name = "dtfs_client",
-    version = "0.3.0-dev",
+    version = "0.3.0",
 )
 
 rust_toolchain = use_extension("//bazel:rust_toolchain.bzl", "rust_toolchain")

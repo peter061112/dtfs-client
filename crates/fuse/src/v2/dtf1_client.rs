@@ -17,11 +17,11 @@ use dtfs_clientd::dtf1::{
     WRITE_FLAG_PUNCH_TAIL,
 };
 use dtfs_proto_types::{direct::DirectMtimeMode, Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,6 +35,47 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_REFUSED_MAX_RETRIES: usize = 3;
 const CONNECT_REFUSED_BASE_BACKOFF_MS: u64 = 50;
+const KNOWN_ZERO_TRACK_CAP: usize = 65_536;
+
+/// Bounded FIFO tracker of inodes that have had `BARRIER_TRUNCATE` or `OP_WRITE`
+/// dispatched to an external `dtfs-clientd` (so `dtfs-clientd` may hold a
+/// `fresh_inodes.known_zero_from` entry). Clean read-only inodes never enter this
+/// tracker and incur zero extra DTF1 RPCs on forget or cold remote invalidation (`F-P0-10`).
+#[derive(Default)]
+struct KnownZeroTracker {
+    set: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl KnownZeroTracker {
+    fn insert(&mut self, ino: u64) -> usize {
+        if ino != 0 && self.set.insert(ino) {
+            while self.set.len() > KNOWN_ZERO_TRACK_CAP {
+                if let Some(old) = self.order.pop_front() {
+                    self.set.remove(&old);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(ino);
+            if self.order.len() > KNOWN_ZERO_TRACK_CAP * 2 {
+                let set = &self.set;
+                self.order.retain(|k| set.contains(k));
+            }
+        }
+        self.set.len()
+    }
+
+    fn remove(&mut self, ino: u64) -> (bool, usize) {
+        let removed = self.set.remove(&ino);
+        (removed, self.set.len())
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+}
 
 struct PooledConn {
     stream: TcpStream,
@@ -194,6 +235,10 @@ pub struct Dtf1DataClient {
     /// Generation-guarded dirty-inode tracker cleared on `flush`/`discard`/`truncate(0)`
     /// ONLY if no concurrent write advanced the inode's write generation during the barrier.
     dirty_inos: StdMutex<DirtyTracker>,
+    /// Bounded tracker of inodes that may have `known_zero_from` armed in external `dtfs-clientd`
+    /// (`BARRIER_TRUNCATE` / `OP_WRITE`). Clean read-only inodes bypass via `known_zero_count == 0`.
+    known_zero_inos: StdMutex<KnownZeroTracker>,
+    known_zero_count: AtomicUsize,
     metrics: Dtf1ClientMetrics,
 }
 
@@ -219,7 +264,54 @@ impl Dtf1DataClient {
             next_req_id: AtomicU64::new(1),
             negotiated_caps: AtomicU32::new(0),
             dirty_inos: StdMutex::new(DirtyTracker::default()),
+            known_zero_inos: StdMutex::new(KnownZeroTracker::default()),
+            known_zero_count: AtomicUsize::new(0),
             metrics: Dtf1ClientMetrics::default(),
+        }
+    }
+
+    /// Record that external `dtfs-clientd` may hold `known_zero_from` state for `ino`.
+    pub(crate) fn record_known_zero_inode(&self, ino: u64) {
+        if ino == 0 {
+            return;
+        }
+        let mut guard = self
+            .known_zero_inos
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let len = guard.insert(ino);
+        self.known_zero_count.store(len, Ordering::Release);
+    }
+
+    /// Atomically check and remove `ino` from `known_zero_inos`. Returns `false` in O(1)
+    /// without acquiring any lock when no inodes are tracked.
+    pub(crate) fn take_known_zero_inode(&self, ino: u64) -> bool {
+        if ino == 0 || self.known_zero_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let mut guard = self
+            .known_zero_inos
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (removed, len) = guard.remove(ino);
+        self.known_zero_count.store(len, Ordering::Release);
+        removed
+    }
+
+    fn clear_known_zero_inode(&self, ino: u64) {
+        if self.known_zero_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self
+            .known_zero_inos
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if ino == 0 {
+            guard.clear();
+            self.known_zero_count.store(0, Ordering::Release);
+        } else {
+            let (_, len) = guard.remove(ino);
+            self.known_zero_count.store(len, Ordering::Release);
         }
     }
 
@@ -316,6 +408,7 @@ impl Dtf1DataClient {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .mark_dirty(ino, write_gen);
+                self.record_known_zero_inode(ino);
             }
             total_written += written;
             cursor = cursor.saturating_add(written as u64);
@@ -430,6 +523,9 @@ impl Dtf1DataClient {
 
     /// Truncate barrier (`OP_DATA_BARRIER(46)` with `BARRIER_TRUNCATE(2)`).
     pub async fn truncate(&self, ino: u64, new_size: u64) -> Result<()> {
+        // Record before RPC so even a timeout after server-side `on_truncate` ensures
+        // future forget or cold remote invalidation clears `known_zero_from`.
+        self.record_known_zero_inode(ino);
         let gen_before = self
             .dirty_inos
             .lock()
@@ -481,6 +577,7 @@ impl Dtf1DataClient {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear_inode_if_unchanged(ino, gen_before);
+        self.clear_known_zero_inode(ino);
         Ok(())
     }
 
@@ -498,6 +595,7 @@ impl Dtf1DataClient {
         )
         .await?;
         self.metrics.barriers_total.fetch_add(1, Ordering::Relaxed);
+        self.clear_known_zero_inode(ino);
         Ok(())
     }
 

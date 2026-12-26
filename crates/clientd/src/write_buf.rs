@@ -1484,7 +1484,6 @@ impl FreshInodeShards {
         }
     }
 
-    #[cfg(test)]
     fn get_known_zero_from(&self, ino: u64) -> Option<u64> {
         self.shards[ino_shard(ino)]
             .read()
@@ -2843,6 +2842,7 @@ pub struct DataEngine {
     cache: Arc<CacheManager>,
     metrics: Arc<Metrics>,
     stage_dir: PathBuf,
+    _cache_dir_lock: fs::File,
     pack_limit: usize,
     buf_pool: PackBufPool,
     state: Arc<Mutex<WriteState>>,
@@ -2911,7 +2911,41 @@ impl DataEngine {
         metrics: Arc<Metrics>,
         max_pack_bytes: usize,
     ) -> Result<Arc<Self>> {
-        let stage_dir = PathBuf::from(&cfg.cache_dir).join("stage");
+        let cache_dir = PathBuf::from(&cfg.cache_dir);
+        fs::create_dir_all(&cache_dir)?;
+        // F-P0-13: Hold an exclusive non-blocking flock on `<cache_dir>/.dtfs-clientd.lock`
+        // for the entire lifetime of `DataEngine` BEFORE scanning/removing `stage/` spill files
+        // so a second live `DataEngine` on the same directory fails fast with `EBUSY` instead
+        // of wiping active spill files belonging to another running mount.
+        let lock_path = cache_dir.join(".dtfs-clientd.lock");
+        let cache_dir_lock = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `cache_dir_lock` is an open file descriptor; LOCK_EX | LOCK_NB is non-blocking.
+            let rc = unsafe {
+                libc::flock(cache_dir_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Err(Error::new(
+                        libc::EBUSY,
+                        format!(
+                            "cache_dir {} is already locked by another live DataEngine ({})",
+                            cache_dir.display(),
+                            lock_path.display()
+                        ),
+                    ));
+                }
+                return Err(err.into());
+            }
+        }
+        let stage_dir = cache_dir.join("stage");
         fs::create_dir_all(&stage_dir)?;
         // Clean any leftover flat or sharded spill files from a previous crash, and
         // pre-create 256 hex shard subdirectories (`00..ff`) to avoid single-directory
@@ -3001,6 +3035,7 @@ impl DataEngine {
             cache,
             metrics,
             stage_dir,
+            _cache_dir_lock: cache_dir_lock,
             pack_limit,
             buf_pool: PackBufPool::new(pool_cap_bytes),
             state: Arc::new(Mutex::new(WriteState::new())),
@@ -3890,7 +3925,7 @@ impl DataEngine {
         // into multi-connection BOS in RAM with ZERO NVMe stage spill; falls back to NVMe spill
         // if BOS stalls beyond 250 ms.
         let streaming_backpressure_bytes = self.cfg.ram_write_bytes.saturating_mul(7) / 8;
-        let soft_deadline = Instant::now() + STREAMING_BACKPRESSURE_MAX_WAIT;
+        let soft_deadline = (Instant::now() + STREAMING_BACKPRESSURE_MAX_WAIT).min(hard_deadline);
         loop {
             let notified = self.inflight_done.notified();
             tokio::pin!(notified);
@@ -3913,10 +3948,10 @@ impl DataEngine {
             }
         }
 
-        // P1-02: Hard RAM backpressure gate (`ram_used_bytes <= max_ram_bytes`) independent of
-        // `spilling_ram_bytes`. Bounds RAM pinned both during normal NVMe spills AND during
-        // NVMe ENOSPC/I/O error 5s spill cooldown (triggering urgent BOS flush instead of
-        // spinning or OOMing).
+        // P1-02 / F-P1-14: Hard RAM backpressure gate (`ram_used_bytes <= max_ram_bytes`)
+        // independent of `spilling_ram_bytes`, strictly bounded by `hard_deadline`. Bounds RAM
+        // pinned both during normal NVMe spills AND during NVMe ENOSPC/I/O error 5s spill
+        // cooldown (triggering urgent BOS flush instead of spinning, hanging, or OOMing).
         let max_ram_bytes = self.cfg.ram_write_bytes;
         loop {
             let spill_notified = self.spill_done.notified();
@@ -3952,26 +3987,55 @@ impl DataEngine {
                     !st.dirty.is_empty(),
                 )
             };
+            if !wait_for_spill && !wait_for_bos_backoff {
+                break;
+            }
+            let rem = hard_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                self.metrics
+                    .dirty_backpressure_timeouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(Error::new(
+                    libc::EBUSY,
+                    "RAM write backpressure timeout waiting for spill/flush",
+                ));
+            }
             if wait_for_spill {
-                tokio::select! {
-                    _ = spill_notified => {}
-                    _ = inflight_notified => {}
-                }
+                let _ = tokio::time::timeout(rem, async {
+                    tokio::select! {
+                        _ = spill_notified => {}
+                        _ = inflight_notified => {}
+                    }
+                })
+                .await;
                 continue;
             }
             if wait_for_bos_backoff {
                 self.flush_trigger.notify_one();
                 if any_inflight_bos {
-                    let _ = tokio::time::timeout(Duration::from_millis(50), inflight_notified).await;
+                    let step_wait = rem.min(Duration::from_millis(50));
+                    let _ = tokio::time::timeout(step_wait, inflight_notified).await;
                 } else if has_dirty_ram {
-                    match self.flush_inner(0, false, false).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            let _ =
-                                tokio::time::timeout(Duration::from_millis(20), inflight_notified)
-                                    .await;
+                    match tokio::time::timeout(rem, self.flush_inner(0, false, false)).await {
+                        Ok(Ok(true)) => {}
+                        Ok(Ok(false)) => {
+                            let rem2 = hard_deadline.saturating_duration_since(Instant::now());
+                            if !rem2.is_zero() {
+                                let step_wait = rem2.min(Duration::from_millis(20));
+                                let _ =
+                                    tokio::time::timeout(step_wait, inflight_notified).await;
+                            }
                         }
-                        Err(e) => return Err(e),
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => {
+                            self.metrics
+                                .dirty_backpressure_timeouts_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Err(Error::new(
+                                libc::EBUSY,
+                                "RAM write backpressure timeout during BOS flush",
+                            ));
+                        }
                     }
                 } else {
                     break;
@@ -5204,6 +5268,11 @@ impl DataEngine {
         self.meta.invalidate_read_plan(ino);
     }
 
+    /// Return the current `known_zero_from` watermark for `ino`, if tracked.
+    pub fn known_zero_from(&self, ino: u64) -> Option<u64> {
+        self.fresh_inodes.get_known_zero_from(ino)
+    }
+
     /// Handle `DATA_BARRIER(PENDING_SIZE)`: return `(pending_size, flags)` for `ino`
     /// across all uncommitted local layers (`dirty`, non-discarded `inflight`, and
     /// non-discarded `pending_enoent`), plus `PENDING_FLAG_RECENT_COMMIT` if `ino`
@@ -5811,165 +5880,180 @@ impl DataEngine {
                 by_mount_epoch.entry(key).or_default().push(item);
             }
 
-            for ((eff_mount_id, claim_epoch), group) in by_mount_epoch {
-                for chunk in group.chunks(DIRECT_MAX_COMMIT_WRITES) {
-                    let mut req = DirectCommitBatchRequest {
-                        mount_id: eff_mount_id,
-                        claim_epoch,
-                        lease_id: None,
-                        packs: Vec::new(),
-                        standalone_digests: Vec::new(),
-                        writes: chunk.iter().map(|p| p.write.clone()).collect(),
-                    };
-                    self.metrics
-                        .enoent_commit_retries_total
-                        .fetch_add(req.writes.len() as u64, Ordering::Relaxed);
-                    let reply = self.commit_batch_with_epoch_retry(&mut req).await?;
-                    if reply.results.len() != chunk.len() {
-                        return Err(Error::new(
-                            libc::EIO,
-                            "pending ENOENT commit-batch reply count mismatch",
-                        ));
-                    }
-                    for (item, res) in chunk.iter().zip(reply.results.iter()) {
-                        if res.errno == 0 {
-                            committed_keys.push((item.write.ino, item.write.chunk_index, item.seq));
-                            self.cache.mark_known_durable([item.write.digest.clone()]);
-                            // Always invalidate ReadPlanCache on ENOENT recovery commits so
-                            // out-of-order/mixed dedup recovery chunks can never leave a stale
-                            // file_size cached.
-                            self.meta.invalidate_read_plan(item.write.ino);
-                        } else if res.errno == libc::ESTALE {
-                            stale_items.push(item.clone());
-                        } else if res.errno == libc::ENOENT && res.unlinked {
-                            unlinked_keys.push((item.write.ino, item.write.chunk_index, item.seq));
-                            self.meta.invalidate_read_plan(item.write.ino);
-                            self.metrics
-                                .discarded_dirty_bytes_total
-                                .fetch_add(item.write.chunk_len as u64, Ordering::Relaxed);
-                        } else if res.errno == libc::ENOENT {
-                            any_still_enoent = true;
-                            backoff_keys.push((item.write.ino, item.write.chunk_index, item.seq));
-                        } else if is_permanent_writeback_errno(res.errno) {
-                            let err = Error::new(
-                                res.errno,
-                                format!(
-                                    "pending ENOENT permanent commit error for ino={} chunk={}",
-                                    item.write.ino, item.write.chunk_index
-                                ),
-                            );
-                            eprintln!(
-                                "dtfs-clientd quarantining pending ENOENT permanent errno={}: ino={} chunk={}",
-                                res.errno, item.write.ino, item.write.chunk_index
-                            );
-                            self.meta.invalidate_read_plan(item.write.ino);
-                            permanent_err_keys.push((
-                                item.write.ino,
-                                item.write.chunk_index,
-                                item.seq,
-                                err,
+            let rpc_res: Result<()> = async {
+                for ((eff_mount_id, claim_epoch), group) in by_mount_epoch {
+                    for chunk in group.chunks(DIRECT_MAX_COMMIT_WRITES) {
+                        let mut req = DirectCommitBatchRequest {
+                            mount_id: eff_mount_id,
+                            claim_epoch,
+                            lease_id: None,
+                            packs: Vec::new(),
+                            standalone_digests: Vec::new(),
+                            writes: chunk.iter().map(|p| p.write.clone()).collect(),
+                        };
+                        self.metrics
+                            .enoent_commit_retries_total
+                            .fetch_add(req.writes.len() as u64, Ordering::Relaxed);
+                        let reply = self.commit_batch_with_epoch_retry(&mut req).await?;
+                        if reply.results.len() != chunk.len() {
+                            return Err(Error::new(
+                                libc::EIO,
+                                "pending ENOENT commit-batch reply count mismatch",
                             ));
-                        } else {
-                            backoff_keys.push((item.write.ino, item.write.chunk_index, item.seq));
-                            eprintln!(
-                                "dtfs-clientd pending ENOENT commit unexpected errno={}: ino={} chunk={}",
-                                res.errno, item.write.ino, item.write.chunk_index
-                            );
-                            if first_hard_err.is_none() {
-                                first_hard_err = Some(Error::new(
+                        }
+                        for (item, res) in chunk.iter().zip(reply.results.iter()) {
+                            if res.errno == 0 {
+                                committed_keys
+                                    .push((item.write.ino, item.write.chunk_index, item.seq));
+                                self.cache.mark_known_durable([item.write.digest.clone()]);
+                                // Always invalidate ReadPlanCache on ENOENT recovery commits so
+                                // out-of-order/mixed dedup recovery chunks can never leave a stale
+                                // file_size cached.
+                                self.meta.invalidate_read_plan(item.write.ino);
+                            } else if res.errno == libc::ESTALE {
+                                stale_items.push(item.clone());
+                            } else if res.errno == libc::ENOENT && res.unlinked {
+                                unlinked_keys
+                                    .push((item.write.ino, item.write.chunk_index, item.seq));
+                                self.meta.invalidate_read_plan(item.write.ino);
+                                self.metrics
+                                    .discarded_dirty_bytes_total
+                                    .fetch_add(item.write.chunk_len as u64, Ordering::Relaxed);
+                            } else if res.errno == libc::ENOENT {
+                                any_still_enoent = true;
+                                backoff_keys
+                                    .push((item.write.ino, item.write.chunk_index, item.seq));
+                            } else if is_permanent_writeback_errno(res.errno) {
+                                let err = Error::new(
                                     res.errno,
                                     format!(
-                                        "pending ENOENT commit failed for ino={} chunk={}",
+                                        "pending ENOENT permanent commit error for ino={} chunk={}",
                                         item.write.ino, item.write.chunk_index
                                     ),
+                                );
+                                eprintln!(
+                                    "dtfs-clientd quarantining pending ENOENT permanent errno={}: ino={} chunk={}",
+                                    res.errno, item.write.ino, item.write.chunk_index
+                                );
+                                self.meta.invalidate_read_plan(item.write.ino);
+                                permanent_err_keys.push((
+                                    item.write.ino,
+                                    item.write.chunk_index,
+                                    item.seq,
+                                    err,
                                 ));
+                            } else {
+                                backoff_keys
+                                    .push((item.write.ino, item.write.chunk_index, item.seq));
+                                eprintln!(
+                                    "dtfs-clientd pending ENOENT commit unexpected errno={}: ino={} chunk={}",
+                                    res.errno, item.write.ino, item.write.chunk_index
+                                );
+                                if first_hard_err.is_none() {
+                                    first_hard_err = Some(Error::new(
+                                        res.errno,
+                                        format!(
+                                            "pending ENOENT commit failed for ino={} chunk={}",
+                                            item.write.ino, item.write.chunk_index
+                                        ),
+                                    ));
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            // Self-heal any ESTALE items (digest swept by server data-gc while queued).
-            if !stale_items.is_empty() {
-                let fallback_mount_id = stale_items
-                    .iter()
-                    .find_map(|p| (p.mount_id != 0).then_some(p.mount_id))
-                    .unwrap_or(0);
-                let pairs: Vec<(DirectWriteCommit, Arc<Vec<u8>>)> = stale_items
-                    .iter()
-                    .map(|p| (p.write.clone(), Arc::clone(&p.bytes)))
-                    .collect();
-                let (pack_commits, lease_guard, _digest_to_loc) =
-                    self.reupload_stale_writes(fallback_mount_id, &pairs).await?;
-                let aligned_items: Vec<(u64, DirectWriteCommit, PendingEnoentCommit)> = stale_items
-                    .into_iter()
-                    .map(|p| {
-                        let mid = p.mount_id;
-                        let w = p.write.clone();
-                        (mid, w, p)
-                    })
-                    .collect();
-                self.commit_packs_and_writes_aligned(
-                    pack_commits,
-                    aligned_items,
-                    lease_guard,
-                    |_w, item, res| {
-                        if res.errno == 0 {
-                            committed_keys.push((item.write.ino, item.write.chunk_index, item.seq));
-                            self.cache.mark_known_durable([item.write.digest.clone()]);
-                            self.meta.invalidate_read_plan(item.write.ino);
-                        } else if res.errno == libc::ENOENT && res.unlinked {
-                            unlinked_keys.push((item.write.ino, item.write.chunk_index, item.seq));
-                            self.meta.invalidate_read_plan(item.write.ino);
-                            self.metrics
-                                .discarded_dirty_bytes_total
-                                .fetch_add(item.write.chunk_len as u64, Ordering::Relaxed);
-                        } else if res.errno == libc::ENOENT {
-                            any_still_enoent = true;
-                            backoff_keys.push((item.write.ino, item.write.chunk_index, item.seq));
-                        } else if is_permanent_writeback_errno(res.errno) {
-                            let err = Error::new(
-                                res.errno,
-                                format!(
-                                    "pending ENOENT stale re-upload permanent error for ino={} chunk={}",
-                                    item.write.ino, item.write.chunk_index
-                                ),
-                            );
-                            eprintln!(
-                                "dtfs-clientd quarantining pending ENOENT stale permanent errno={}: ino={} chunk={}",
-                                res.errno, item.write.ino, item.write.chunk_index
-                            );
-                            self.meta.invalidate_read_plan(item.write.ino);
-                            permanent_err_keys.push((
-                                item.write.ino,
-                                item.write.chunk_index,
-                                item.seq,
-                                err,
-                            ));
-                        } else {
-                            backoff_keys.push((item.write.ino, item.write.chunk_index, item.seq));
-                            eprintln!(
-                                "dtfs-clientd pending ENOENT stale re-upload unexpected errno={}: ino={} chunk={}",
-                                res.errno, item.write.ino, item.write.chunk_index
-                            );
-                            if first_hard_err.is_none() {
-                                first_hard_err = Some(Error::new(
+                // Self-heal any ESTALE items (digest swept by server data-gc while queued).
+                if !stale_items.is_empty() {
+                    let fallback_mount_id = stale_items
+                        .iter()
+                        .find_map(|p| (p.mount_id != 0).then_some(p.mount_id))
+                        .unwrap_or(0);
+                    let pairs: Vec<(DirectWriteCommit, Arc<Vec<u8>>)> = stale_items
+                        .iter()
+                        .map(|p| (p.write.clone(), Arc::clone(&p.bytes)))
+                        .collect();
+                    let (pack_commits, lease_guard, _digest_to_loc) =
+                        self.reupload_stale_writes(fallback_mount_id, &pairs).await?;
+                    let aligned_items: Vec<(u64, DirectWriteCommit, PendingEnoentCommit)> =
+                        stale_items
+                            .into_iter()
+                            .map(|p| {
+                                let mid = p.mount_id;
+                                let w = p.write.clone();
+                                (mid, w, p)
+                            })
+                            .collect();
+                    self.commit_packs_and_writes_aligned(
+                        pack_commits,
+                        aligned_items,
+                        lease_guard,
+                        |_w, item, res| {
+                            if res.errno == 0 {
+                                committed_keys
+                                    .push((item.write.ino, item.write.chunk_index, item.seq));
+                                self.cache.mark_known_durable([item.write.digest.clone()]);
+                                self.meta.invalidate_read_plan(item.write.ino);
+                            } else if res.errno == libc::ENOENT && res.unlinked {
+                                unlinked_keys
+                                    .push((item.write.ino, item.write.chunk_index, item.seq));
+                                self.meta.invalidate_read_plan(item.write.ino);
+                                self.metrics
+                                    .discarded_dirty_bytes_total
+                                    .fetch_add(item.write.chunk_len as u64, Ordering::Relaxed);
+                            } else if res.errno == libc::ENOENT {
+                                any_still_enoent = true;
+                                backoff_keys
+                                    .push((item.write.ino, item.write.chunk_index, item.seq));
+                            } else if is_permanent_writeback_errno(res.errno) {
+                                let err = Error::new(
                                     res.errno,
                                     format!(
-                                        "pending ENOENT stale re-upload failed for ino={} chunk={}",
+                                        "pending ENOENT stale re-upload permanent error for ino={} chunk={}",
                                         item.write.ino, item.write.chunk_index
                                     ),
+                                );
+                                eprintln!(
+                                    "dtfs-clientd quarantining pending ENOENT stale permanent errno={}: ino={} chunk={}",
+                                    res.errno, item.write.ino, item.write.chunk_index
+                                );
+                                self.meta.invalidate_read_plan(item.write.ino);
+                                permanent_err_keys.push((
+                                    item.write.ino,
+                                    item.write.chunk_index,
+                                    item.seq,
+                                    err,
                                 ));
+                            } else {
+                                backoff_keys
+                                    .push((item.write.ino, item.write.chunk_index, item.seq));
+                                eprintln!(
+                                    "dtfs-clientd pending ENOENT stale re-upload unexpected errno={}: ino={} chunk={}",
+                                    res.errno, item.write.ino, item.write.chunk_index
+                                );
+                                if first_hard_err.is_none() {
+                                    first_hard_err = Some(Error::new(
+                                        res.errno,
+                                        format!(
+                                            "pending ENOENT stale re-upload failed for ino={} chunk={}",
+                                            item.write.ino, item.write.chunk_index
+                                        ),
+                                    ));
+                                }
                             }
-                        }
-                        Ok(())
-                    },
-                )
-                .await?;
+                            Ok(())
+                        },
+                    )
+                    .await?;
+                }
+                Ok(())
             }
+            .await;
 
-            // Remove committed/unlinked/permanently-failed entries (matching seq) and refresh
-            // post-RPC backoff deadline (without double-incrementing `retry_attempts`).
+            // F-P1-15: ALWAYS remove committed/unlinked/permanently-failed entries (matching seq)
+            // accumulated so far BEFORE returning on any RPC error from a later chunk or
+            // `reupload_stale_writes`, and refresh post-RPC backoff deadline (without
+            // double-incrementing `retry_attempts`).
             if !committed_keys.is_empty()
                 || !unlinked_keys.is_empty()
                 || !permanent_err_keys.is_empty()
@@ -6054,7 +6138,13 @@ impl DataEngine {
 
             drop(_guard);
 
+            // Prefer `first_hard_err` over a later transient `rpc_res` error so a consumed
+            // permanent error (e.g. `EDQUOT` cleared from `writeback_errors` for `target_ino`)
+            // is never lost behind a subsequent transient RPC failure.
             if let Some(err) = first_hard_err {
+                return Err(err);
+            }
+            if let Err(err) = rpc_res {
                 return Err(err);
             }
             if !any_still_enoent {
@@ -12790,6 +12880,8 @@ mod tests {
         assert_eq!(eng.buf_pool().max_cached_bytes(), 128 * 1024 * 1024);
         assert_eq!(bos.pack_cache_max_bytes(), 32 * 1024 * 1024);
         assert_eq!(cache.durable_lru_max_digests(), 128_000);
+        // Release cache_dir exclusive flock before instantiating a second DataEngine on the same dir.
+        drop(eng);
 
         // 2. Explicit overrides on `for_embedded_compact` are preserved through normalization
         //    and propagated into PackBufPool, PackBlobCache, and DurableLru.
@@ -15281,6 +15373,333 @@ mod tests {
         drop(p2);
         assert_eq!(budget.used_bytes(), 0);
 
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn f_p0_13_data_engine_cache_dir_flock_prevents_stage_wipe() {
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-fp0-13-flock-{}-{}",
+            std::process::id(),
+            STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cache_dir = workdir.join("cache");
+        let bos_dir = workdir.join("bos");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&bos_dir).unwrap();
+
+        let make_engine = |cdir: &Path, bdir: &Path| {
+            let mut cfg = Config::for_embedded(
+                "http://127.0.0.1:1".to_owned(),
+                "tok".to_owned(),
+                cdir.to_string_lossy().to_string(),
+            );
+            cfg.normalize_embedded().unwrap();
+            let cfg = Arc::new(cfg);
+            let metrics = Arc::new(Metrics::default());
+            let cache = CacheManager::open(cdir, 4 * 1024 * 1024, 4 * 1024 * 1024, Arc::clone(&metrics))
+                .unwrap();
+            let meta = Arc::new(
+                MetaClient::new(
+                    "http://127.0.0.1:1".to_owned(),
+                    "tok".to_owned(),
+                    1000,
+                    Arc::clone(&metrics),
+                )
+                .unwrap(),
+            );
+            let layout = dtfs_proto_types::direct::DirectStorageLayout {
+                layout_epoch: 1,
+                chunk_bytes: CHUNK,
+                max_pack_bytes: DIRECT_MAX_PACK_BYTES,
+                gc_grace_seconds: 900,
+                metadata_only: true,
+                targets: Vec::new(),
+                local_backend: Some(bdir.to_string_lossy().to_string()),
+                policy: None,
+                quota_headroom: None,
+            };
+            let bos =
+                Arc::new(BosPool::from_config_and_layout(&cfg, &layout, Arc::clone(&metrics)).unwrap());
+            DataEngine::new(cfg, meta, bos, cache, metrics, DIRECT_MAX_PACK_BYTES)
+        };
+
+        let eng1 = make_engine(&cache_dir, &bos_dir).expect("first DataEngine acquires flock");
+        let sentinel = cache_dir.join("stage").join("00").join("live-spill.bin");
+        std::fs::write(&sentinel, b"live-spill-data").unwrap();
+
+        let err = match make_engine(&cache_dir, &bos_dir) {
+            Ok(_) => panic!("second concurrent DataEngine on same cache_dir must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, libc::EBUSY, "expected EBUSY, got {err}");
+        assert!(
+            sentinel.exists(),
+            "live stage/ spill file must NOT be wiped when flock acquisition fails"
+        );
+
+        drop(eng1);
+
+        let _eng2 = make_engine(&cache_dir, &bos_dir)
+            .expect("DataEngine must succeed once prior holder drops");
+        assert!(
+            !sentinel.exists(),
+            "orphaned spill file should be cleaned once exclusive flock is acquired"
+        );
+
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn f_p1_14_wait_for_write_admission_third_loop_respects_hard_deadline() {
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-fp1-14-deadline-{}-{}",
+            std::process::id(),
+            STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cache_dir = workdir.join("cache");
+        let bos_dir = workdir.join("bos");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&bos_dir).unwrap();
+
+        let mut cfg = Config::for_embedded(
+            "http://127.0.0.1:1".to_owned(),
+            "tok".to_owned(),
+            cache_dir.to_string_lossy().to_string(),
+        );
+        cfg.ram_write_bytes = 256 * 1024;
+        cfg.max_dirty_bytes_total = 64 * 1024 * 1024;
+        cfg.max_spill_bytes = 64 * 1024 * 1024;
+        cfg.normalize_embedded().unwrap();
+        let cfg = Arc::new(cfg);
+        let metrics = Arc::new(Metrics::default());
+        let cache =
+            CacheManager::open(&cache_dir, 4 * 1024 * 1024, 4 * 1024 * 1024, Arc::clone(&metrics))
+                .unwrap();
+        let meta = Arc::new(
+            MetaClient::new(
+                "http://127.0.0.1:1".to_owned(),
+                "tok".to_owned(),
+                1000,
+                Arc::clone(&metrics),
+            )
+            .unwrap(),
+        );
+        let layout = dtfs_proto_types::direct::DirectStorageLayout {
+            layout_epoch: 1,
+            chunk_bytes: CHUNK,
+            max_pack_bytes: DIRECT_MAX_PACK_BYTES,
+            gc_grace_seconds: 900,
+            metadata_only: true,
+            targets: Vec::new(),
+            local_backend: Some(bos_dir.to_string_lossy().to_string()),
+            policy: None,
+            quota_headroom: None,
+        };
+        let bos =
+            Arc::new(BosPool::from_config_and_layout(&cfg, &layout, Arc::clone(&metrics)).unwrap());
+        let eng =
+            DataEngine::new(cfg, meta, bos, cache, Arc::clone(&metrics), DIRECT_MAX_PACK_BYTES)
+                .unwrap();
+
+        // Case 1: `wait_for_spill` branch (in_flight_spills > 0 and ram_used > max_ram_bytes).
+        eng.in_flight_spills.store(1, Ordering::Release);
+        {
+            let mut st = eng.state.lock().unwrap();
+            st.ram_dirty_bytes = eng.cfg.ram_write_bytes + 4096;
+            st.spilling_ram_bytes = eng.cfg.ram_write_bytes;
+        }
+        let started = Instant::now();
+        let err = eng
+            .wait_for_write_admission(4096, Instant::now() + Duration::from_millis(60))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, libc::EBUSY);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "wait_for_spill must respect hard_deadline, elapsed={:?}",
+            started.elapsed()
+        );
+
+        // Case 2: `wait_for_bos_backoff` branch (in_flight_spills == 0, ram_used > max_ram_bytes,
+        // and an inflight BOS batch prevents direct flush_inner).
+        eng.in_flight_spills.store(0, Ordering::Release);
+        metrics.flush_claimed_batches.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut st = eng.state.lock().unwrap();
+            st.ram_dirty_bytes = eng.cfg.ram_write_bytes + 4096;
+            st.spilling_ram_bytes = 0;
+            st.inflight.push(Arc::new(FlushingBatch {
+                id: 1,
+                inodes: BTreeMap::new(),
+                discard_epochs: HashMap::new(),
+                truncate_epochs: HashMap::new(),
+                barrier_inos: HashSet::new(),
+                saw_concurrent_waves: AtomicBool::new(false),
+                bytes_accounted: 0,
+                claim_metrics: Arc::clone(&metrics),
+                materialized_bound: 0,
+                needs_rmw_scratch: false,
+                adaptive_pack_limit: DIRECT_MAX_PACK_BYTES,
+                skip_write_disk_cache: false,
+            }));
+        }
+        let started = Instant::now();
+        let err = eng
+            .wait_for_write_admission(4096, Instant::now() + Duration::from_millis(60))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, libc::EBUSY);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "wait_for_bos_backoff must respect hard_deadline, elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(metrics.dirty_backpressure_timeouts_total.load(Ordering::Relaxed) >= 2);
+
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn f_p1_15_retry_pending_enoent_removes_committed_chunks_before_later_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let call_count = Arc::new(AtomicU64::new(0));
+        let call_count_srv = Arc::clone(&call_count);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&call_count_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = match stream.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let _ = n;
+                    let idx = calls.fetch_add(1, Ordering::SeqCst);
+                    if idx == 0 {
+                        // First commit-batch (mount_id=1) succeeds with errno=0.
+                        let body = r#"{"packs_registered":0,"durable_marked":0,"committed":1,"failed":0,"results":[{"ino":7101,"chunk_index":0,"errno":0,"unlinked":false}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        // Second commit-batch (mount_id=2) returns HTTP 500 error.
+                        let body = r#"{"error":"simulated failure"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-fp1-15-enoent-{}-{}",
+            std::process::id(),
+            STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cache_dir = workdir.join("cache");
+        let bos_dir = workdir.join("bos");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&bos_dir).unwrap();
+
+        let meta_url = format!("http://{addr}");
+        let mut cfg = Config::for_embedded(
+            meta_url.clone(),
+            "tok".to_owned(),
+            cache_dir.to_string_lossy().to_string(),
+        );
+        cfg.normalize_embedded().unwrap();
+        let cfg = Arc::new(cfg);
+        let metrics = Arc::new(Metrics::default());
+        let cache =
+            CacheManager::open(&cache_dir, 4 * 1024 * 1024, 4 * 1024 * 1024, Arc::clone(&metrics))
+                .unwrap();
+        let meta =
+            Arc::new(MetaClient::new(meta_url, "tok".to_owned(), 1000, Arc::clone(&metrics)).unwrap());
+        let layout = dtfs_proto_types::direct::DirectStorageLayout {
+            layout_epoch: 1,
+            chunk_bytes: CHUNK,
+            max_pack_bytes: DIRECT_MAX_PACK_BYTES,
+            gc_grace_seconds: 900,
+            metadata_only: true,
+            targets: Vec::new(),
+            local_backend: Some(bos_dir.to_string_lossy().to_string()),
+            policy: None,
+            quota_headroom: None,
+        };
+        let bos =
+            Arc::new(BosPool::from_config_and_layout(&cfg, &layout, Arc::clone(&metrics)).unwrap());
+        let eng =
+            DataEngine::new(cfg, meta, bos, cache, Arc::clone(&metrics), DIRECT_MAX_PACK_BYTES)
+                .unwrap();
+
+        // Queue two pending ENOENT commits under distinct mount_ids so they split into two
+        // sequential `commit_batch` RPCs: chunk 1 commits, chunk 2 fails with HTTP 500.
+        let now = Instant::now();
+        {
+            let mut st = eng.state.lock().unwrap();
+            for (seq, (ino, mount_id)) in [(1u64, (7101u64, 1u64)), (2u64, (7102u64, 2u64))] {
+                let bytes = Arc::new(vec![0xABu8; 4096]);
+                st.insert_pending_enoent(
+                    ino,
+                    0,
+                    PendingEnoentCommit {
+                        seq,
+                        write: DirectWriteCommit {
+                            ino,
+                            chunk_index: 0,
+                            chunk_len: bytes.len() as u32,
+                            written_pages: None,
+                            punched_pages: None,
+                            file_size: bytes.len() as u64,
+                            exact_size: false,
+                            digest: format!("{:064x}", ino),
+                            mtime_mode: DirectMtimeMode::Now,
+                            mtime_ns: 0,
+                        },
+                        mount_id,
+                        first_seen: now,
+                        retry_attempts: 0,
+                        next_retry: now,
+                        discard_epoch: 0,
+                        truncate_epoch: 0,
+                        bytes,
+                    },
+                    &eng.dirty_ino_count,
+                    &eng.active_inodes,
+                );
+            }
+        }
+
+        let res = eng.retry_pending_enoent_commits(0, None, false).await;
+        assert!(res.is_err(), "second mount_id batch HTTP 500 must return Err");
+        assert!(call_count.load(Ordering::SeqCst) >= 2);
+
+        let st = eng.state.lock().unwrap();
+        assert!(
+            !st.pending_enoent.contains_key(&7101),
+            "F-P1-15: chunk committed in batch 1 MUST be removed from pending_enoent even when batch 2 errors"
+        );
+        assert!(
+            st.pending_enoent.contains_key(&7102),
+            "chunk from failed batch 2 must remain queued for retry"
+        );
+        drop(st);
+        server.abort();
         let _ = std::fs::remove_dir_all(&workdir);
     }
 }

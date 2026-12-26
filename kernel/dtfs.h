@@ -501,6 +501,7 @@ struct dtfs_stage_ent {
  u32 nruns;
  bool on_list;
  bool inflight;              /* the drain lane owns this entry */
+ bool publishing;            /* dtfs_stage_flush() is still populating/publishing */
  bool dead;
  bool zombied;
  bool disk_backed;           /* the payload file exists */
@@ -523,7 +524,7 @@ struct dtfs_stage {
  u64 capacity;                     /* hard byte bound (mount option) */
  u64 used;                         /* live staged bytes (gauge) */
  u64 mem_used;                     /* payload not yet persisted */
- u64 seq;                          /* unique payload file names */
+ atomic64_t seq;                   /* unique payload file names */
  atomic_t jobs;                    /* queued + running persistence jobs */
  atomic_t fifo_count;              /* entries on fifo (lock-free peek) */
  atomic_t barrier;                 /* a filesystem barrier is running */
@@ -979,7 +980,15 @@ struct dtfs_sb {
   * drain pass without counting list nodes by walking them. */
  unsigned int dirty_count;
  bool stopping;
+ bool read_stopping; /* kill_sb read-cohort teardown before kill_anon_super */
  bool umounting;   /* kill_sb entered: cap RPC deadlines so worker runs end */
+ /* Per-mount tracking for pending/running eager digest_work items so unmount
+  * cancels delayed timers and waits for in-flight workers before eviction. */
+ spinlock_t digest_list_lock;
+ struct list_head digest_inodes;
+ wait_queue_head_t digest_done;
+ atomic_t digest_active;
+ bool digest_closed;
  /* Debugfs instrumentation: per-mount counters so a slow write(2) can be
   * attributed to the exact kernel path without rebuilding.  rpc_ops[] counts
   * every transport exchange by opcode; the ev_* counters mark the entry
@@ -1461,10 +1470,11 @@ struct dtfs_inode {
  /* Feature 1 (Bazel digest xattr): asynchronous SHA256 producer state and
   * the local (ino, write_gen, size, mtime)->digest cache.  digest_valid is
   * cleared on the first dirtying write; the producer re-arms once the
-  * inode is settled again.  digest_scheduled/digest_work are guarded by
-  * wb_lock; the work holds one inode reference. */
+  * inode is settled again.  digest_scheduled and digest_node are guarded by
+  * sbi->digest_list_lock; the work holds one inode reference. */
  struct mutex digest_lock;
  struct delayed_work digest_work;
+ struct list_head digest_node;
  bool digest_scheduled;
  bool digest_valid;
  u64 digest_gen;

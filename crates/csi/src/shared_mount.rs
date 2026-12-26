@@ -466,10 +466,11 @@ impl SharedMountSpec {
             .clamp(1, 64)
     }
 
-    /// Resolve effective local host cache path.
+    /// Resolve effective local host cache path, always scoped by `mount_id` so distinct
+    /// StorageClasses sharing a base `cache_path` never collide on `stage/` spill files.
     pub fn resolved_cache_path(&self, default_cache_root: &Path, mount_id: &str) -> PathBuf {
         match &self.cache_path {
-            Some(p) => PathBuf::from(p),
+            Some(p) => PathBuf::from(p).join(mount_id),
             None => default_cache_root.join(mount_id),
         }
     }
@@ -801,5 +802,45 @@ mod tests {
         assert_eq!(limited.quota_inodes, Some(100_000));
         assert_eq!(limited.max_rss_bytes, Some(2 * 1024 * 1024 * 1024));
         assert_ne!(base.mount_id(), limited.mount_id());
+    }
+
+    #[test]
+    fn f_p0_13_resolved_cache_path_always_scopes_by_mount_id() {
+        let default_root = Path::new("/var/lib/dtfs/csi-cache");
+
+        let mut sc_a = BTreeMap::new();
+        sc_a.insert("driver".into(), "fuse".into());
+        sc_a.insert("mount_key".into(), "sc-alpha".into());
+        sc_a.insert("cache_path".into(), "/data/dtfs-shared-cache".into());
+
+        let mut sc_b = BTreeMap::new();
+        sc_b.insert("driver".into(), "fuse".into());
+        sc_b.insert("mount_key".into(), "sc-beta".into());
+        sc_b.insert("cache_path".into(), "/data/dtfs-shared-cache".into());
+
+        let spec_a = SharedMountSpec::from_parameters("fuse", &sc_a, None, None).unwrap();
+        let spec_b = SharedMountSpec::from_parameters("fuse", &sc_b, None, None).unwrap();
+        let id_a = spec_a.mount_id();
+        let id_b = spec_b.mount_id();
+        assert_ne!(id_a, id_b);
+
+        let path_a = spec_a.resolved_cache_path(default_root, &id_a);
+        let path_b = spec_b.resolved_cache_path(default_root, &id_b);
+        assert_eq!(path_a, PathBuf::from("/data/dtfs-shared-cache").join(&id_a));
+        assert_eq!(path_b, PathBuf::from("/data/dtfs-shared-cache").join(&id_b));
+        assert_ne!(
+            path_a, path_b,
+            "F-P0-13: distinct StorageClasses sharing cache_path must get disjoint mount_id subdirs"
+        );
+
+        let mut sc_default = BTreeMap::new();
+        sc_default.insert("driver".into(), "fuse".into());
+        sc_default.insert("mount_key".into(), "sc-default".into());
+        let spec_def = SharedMountSpec::from_parameters("fuse", &sc_default, None, None).unwrap();
+        let id_def = spec_def.mount_id();
+        assert_eq!(
+            spec_def.resolved_cache_path(default_root, &id_def),
+            default_root.join(&id_def)
+        );
     }
 }

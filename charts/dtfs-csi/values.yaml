@@ -17,11 +17,11 @@ images:
   kernel:
     repository: registry.example.com/dtfs/dtfs-csi-kernel
     digest: sha256:61e12f3697a7f190617a30d7d7f4992629a71b871d4a76368ac34784002704d3
-    tag: "0.3.0-dev"
+    tag: "0.3.0"
   fuse:
     repository: registry.example.com/dtfs/dtfs-csi-fuse
     digest: sha256:ac9b0dc4e6e94f370ecad057e5c71fe396f39a5ce3f58be1fa551d64e1b4a0d6
-    tag: "0.3.0-dev"
+    tag: "0.3.0"
   provisioner: registry.example.com/dtfs/csi-provisioner@sha256:608640c92ee853e657ce663bc955f866910858d0f5c746da088ffb497d44a453
   resizer: registry.example.com/dtfs/csi-resizer@sha256:fc764369dcb1dd3a031b6a842e265b7a19766e6817acd1b7bcdd5c413275638b
   snapshotter: registry.example.com/dtfs/csi-snapshotter@sha256:5f4bb469fec51147ce157329dab598c758da1b018bad6dad26f0ff469326d769

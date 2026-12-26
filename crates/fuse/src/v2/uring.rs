@@ -12,13 +12,14 @@
 
 use super::abi::{
     read_struct, struct_as_bytes, FuseBatchForgetIn, FuseForgetIn, FuseForgetOne, FuseInHeader,
-    FuseInterruptIn, FuseOutHeader, FuseUringCmdReq, FuseUringReqHeader, NegotiatedCaps,
-    FUSE_BATCH_FORGET, FUSE_DESTROY, FUSE_FORGET, FUSE_INTERRUPT,
+    FuseInterruptIn, FuseOutHeader, FuseReleaseIn, FuseUringCmdReq, FuseUringReqHeader,
+    NegotiatedCaps, FUSE_BATCH_FORGET, FUSE_DESTROY, FUSE_FORGET, FUSE_INTERRUPT,
     FUSE_IO_URING_CMD_COMMIT_AND_FETCH, FUSE_IO_URING_CMD_REGISTER, FUSE_URING_IOV_SEGS,
     FUSE_URING_OP_IN_OUT_SZ,
 };
 use super::dev_fuse::{
-    dispatch_raw_request, system_page_size, try_encode_inline_sync, FuseHandler, SyncInlineOutcome,
+    dispatch_raw_request, system_page_size, try_encode_inline_sync, FuseHandler, RequestContext,
+    SyncInlineOutcome, SyncRollback,
 };
 use super::metrics::FuseV2Metrics;
 use std::io;
@@ -664,11 +665,20 @@ impl Drop for IoUringRing {
     }
 }
 
+/// Inline synchronous rollback preserved across `FUSE_IO_URING_CMD_COMMIT_AND_FETCH`
+/// until the next CQE confirms commit success (`cqe.res >= 0`) or reports `-ENOENT`
+/// (`F-P1-19`: kernel aborted/interrupted the request before receiving our reply).
+struct PendingRollback {
+    rollback: SyncRollback,
+    ctx: RequestContext,
+}
+
 /// Pre-allocated per-slot header + payload buffers registered with Linux 6.14+ `fuse_uring`.
 struct UringEntrySlot {
     header: Box<FuseUringReqHeader>,
     payload: Vec<u8>,
     iov: Box<[libc::iovec; FUSE_URING_IOV_SEGS]>,
+    pending_rollback: Option<PendingRollback>,
 }
 
 impl UringEntrySlot {
@@ -689,6 +699,7 @@ impl UringEntrySlot {
             header,
             payload,
             iov,
+            pending_rollback: None,
         }
     }
 
@@ -727,6 +738,7 @@ impl UringEntrySlot {
     /// or hang the mount after `queue_depth` interruptions (`P1-03`).
     fn make_rearm_fetch_sqe(&mut self, qid: u16, slot_idx: usize, errno: i32) -> IoUringSqe128 {
         if errno == libc::ENOENT || self.header.ring_ent_in_out.commit_id == 0 {
+            self.pending_rollback = None;
             self.header.in_out.fill(0);
             self.header.ring_ent_in_out.flags = 0;
             self.header.ring_ent_in_out.payload_sz = 0;
@@ -735,12 +747,100 @@ impl UringEntrySlot {
             self.header.ring_ent_in_out.commit_id = 0;
             self.make_sqe(FUSE_IO_URING_CMD_REGISTER, qid, 0, slot_idx)
         } else {
-            // R2-P1-4: Preserve staged reply `in_out` and `payload_sz` on `-EINTR`/`-EAGAIN`
-            // retry of `COMMIT_AND_FETCH` so the uncommitted reply is never zero-corrupted!
+            // R2-P1-4 / F-P1-19: Preserve staged reply `in_out`, `payload_sz`, AND
+            // `pending_rollback` on `-EINTR`/`-EAGAIN` retry of `COMMIT_AND_FETCH` so
+            // the uncommitted reply is never zero-corrupted and rollback remains armed!
             let cid = self.header.ring_ent_in_out.commit_id;
             self.make_sqe(FUSE_IO_URING_CMD_COMMIT_AND_FETCH, qid, cid, slot_idx)
         }
     }
+}
+
+/// Execute a saved inline synchronous rollback when a staged inline reply is NOT
+/// delivered to the kernel (`-ENOENT`, oversized `-EIO`, `push_sqe_flushing` failure,
+/// or unexpected negative CQE).
+fn execute_uring_sync_rollback<H: FuseHandler + 'static>(
+    pending: PendingRollback,
+    handler: &Arc<H>,
+    rt: Option<&tokio::runtime::Handle>,
+) {
+    let PendingRollback { rollback, ctx } = pending;
+    match rollback {
+        SyncRollback::Lookup { nodeid } => {
+            if nodeid != 0 {
+                handler.forget(nodeid, 1);
+            }
+        }
+        SyncRollback::Open { fh, req_flags } => {
+            let rel_req = FuseReleaseIn {
+                fh,
+                flags: req_flags,
+                release_flags: 0,
+                lock_owner: 0,
+            };
+            if handler.try_release_sync(ctx, rel_req).is_none() {
+                if let Some(rt) = rt {
+                    let h = Arc::clone(handler);
+                    rt.spawn(async move {
+                        let _ = h.release(ctx, rel_req).await;
+                    });
+                }
+            }
+        }
+        SyncRollback::Opendir { fh, req_flags } => {
+            let rel_req = FuseReleaseIn {
+                fh,
+                flags: req_flags,
+                release_flags: 0,
+                lock_owner: 0,
+            };
+            if handler.try_releasedir_sync(ctx, rel_req).is_none() {
+                if let Some(rt) = rt {
+                    let h = Arc::clone(handler);
+                    rt.spawn(async move {
+                        let _ = h.releasedir(ctx, rel_req).await;
+                    });
+                }
+            }
+        }
+        SyncRollback::ReaddirPlus { nodeids } => {
+            for nodeid in nodeids {
+                if nodeid != 0 {
+                    handler.forget(nodeid, 1);
+                }
+            }
+        }
+    }
+}
+
+/// Take and execute any armed `PendingRollback` on `slot` (used on `push_sqe_flushing`
+/// failures, unexpected negative CQEs, and fatal CQE teardown).
+fn rollback_slot_if_armed<H: FuseHandler + 'static>(
+    slot: &mut UringEntrySlot,
+    handler: &Arc<H>,
+    rt: Option<&tokio::runtime::Handle>,
+) {
+    if let Some(pending) = slot.pending_rollback.take() {
+        execute_uring_sync_rollback(pending, handler, rt);
+    }
+}
+
+/// Handle a recoverable CQE error (`-ENOENT`, `-EINTR`, `-EAGAIN`) on a ring slot:
+/// on `-ENOENT`, invoke any preserved [`PendingRollback`] before clearing and re-registering
+/// the slot; on `-EINTR`/`-EAGAIN` with an in-flight `commit_id`, preserve `pending_rollback`
+/// and retry `COMMIT_AND_FETCH`.
+fn rearm_slot_on_recoverable_cqe<H: FuseHandler + 'static>(
+    slot: &mut UringEntrySlot,
+    qid: u16,
+    slot_idx: usize,
+    errno: i32,
+    handler: &Arc<H>,
+    rt: Option<&tokio::runtime::Handle>,
+) -> IoUringSqe128 {
+    if errno == libc::ENOENT {
+        rollback_slot_if_armed(slot, handler, rt);
+    }
+    slot.make_rearm_fetch_sqe(qid, slot_idx, errno)
 }
 
 #[inline]
@@ -1101,6 +1201,7 @@ fn encode_uring_reply(slot: &mut UringEntrySlot, unique: u64, out_err: i32, out_
     if !reply_slice.is_empty() {
         slot.payload[..reply_slice.len()].copy_from_slice(reply_slice);
     }
+    slot.pending_rollback = None;
     slot.header.ring_ent_in_out.flags = 0;
     slot.header.ring_ent_in_out.payload_sz = reply_slice.len() as u32;
     slot.header.ring_ent_in_out.padding = 0;
@@ -1353,13 +1454,14 @@ pub(crate) fn run_uring_session_with_destroy<H: FuseHandler + 'static>(
 ///
 /// Returns `true` if `slot` was encoded with the reply (and metrics recorded) ready
 /// for immediate `FUSE_IO_URING_CMD_COMMIT_AND_FETCH`, or `false` on cache miss / async op.
-fn try_dispatch_uring_sync_slot<H: FuseHandler>(
+fn try_dispatch_uring_sync_slot<H: FuseHandler + 'static>(
     slot: &mut UringEntrySlot,
     in_hdr: FuseInHeader,
     payload_sz: usize,
     handler: &Arc<H>,
     metrics: &FuseV2Metrics,
     sync_reply_buf: &mut Vec<u8>,
+    rt: Option<&tokio::runtime::Handle>,
 ) -> bool {
     let started = Instant::now();
     match in_hdr.opcode {
@@ -1421,17 +1523,37 @@ fn try_dispatch_uring_sync_slot<H: FuseHandler>(
         try_encode_inline_sync(in_hdr, op_in, Some(payload), handler, sync_reply_buf)
     })) {
         Ok(SyncInlineOutcome::Miss) => false,
-        Ok(SyncInlineOutcome::Hit { out_err, .. }) => {
+        Ok(SyncInlineOutcome::Hit { out_err, rollback }) => {
             let body = if sync_reply_buf.len() > size_of::<FuseOutHeader>() {
                 &sync_reply_buf[size_of::<FuseOutHeader>()..]
             } else {
                 &[]
             };
+            let oversized = out_err == 0 && body.len() > slot.payload.len();
             encode_uring_reply(slot, in_hdr.unique, out_err, body);
+            if oversized {
+                // Reply was replaced with `-EIO` (body never delivered to kernel): execute
+                // rollback immediately so lookup counts / open handles never leak (`F-P1-19`).
+                if let Some(rb) = rollback {
+                    execute_uring_sync_rollback(
+                        PendingRollback {
+                            rollback: rb,
+                            ctx: RequestContext::from(in_hdr),
+                        },
+                        handler,
+                        rt,
+                    );
+                }
+            } else {
+                slot.pending_rollback = rollback.map(|rb| PendingRollback {
+                    rollback: rb,
+                    ctx: RequestContext::from(in_hdr),
+                });
+            }
             metrics.record_op(
                 in_hdr.opcode,
                 started.elapsed().as_nanos() as u64,
-                out_err != 0,
+                out_err != 0 || oversized,
             );
             true
         }
@@ -1728,23 +1850,42 @@ fn handle_uring_cqe<H: FuseHandler + 'static>(
     if cqe.res < 0 {
         let errno = -cqe.res;
         if is_fatal_uring_cqe_errno(errno) {
+            if slot_idx < queue.slots.len() {
+                rollback_slot_if_armed(&mut queue.slots[slot_idx], handler, Some(rt));
+            }
             *dev_dead = true;
             return false;
         }
-        // P1-03: Re-arm `UringEntrySlot` with a fresh fetch SQE on recoverable CQE errors
-        // (`-ENOENT`, `-EINTR`, `-EAGAIN`) so 64 interrupted requests never exhaust the ring!
+        // P1-03 / F-P1-19: Re-arm `UringEntrySlot` on recoverable CQE errors (`-ENOENT`,
+        // `-EINTR`, `-EAGAIN`); on `-ENOENT`, invoke any preserved `SyncRollback` before
+        // re-registering the slot so aborted inline `LOOKUP`/`OPEN`/`OPENDIR`/`READDIRPLUS`
+        // never leak lookup counts or open handles!
         if is_recoverable_uring_cqe_errno(errno) && slot_idx < queue.slots.len() {
-            let sqe = queue.slots[slot_idx].make_rearm_fetch_sqe(qid, slot_idx, errno);
+            let sqe = rearm_slot_on_recoverable_cqe(
+                &mut queue.slots[slot_idx],
+                qid,
+                slot_idx,
+                errno,
+                handler,
+                Some(rt),
+            );
             if queue.ring.push_sqe_flushing(sqe, pending_submit).is_err() {
+                rollback_slot_if_armed(&mut queue.slots[slot_idx], handler, Some(rt));
                 *dev_dead = true;
                 return false;
             }
+        } else if slot_idx < queue.slots.len() {
+            // Unexpected non-fatal, non-recoverable negative CQE: staged reply was not
+            // committed, so execute and clear any armed rollback cleanly.
+            rollback_slot_if_armed(&mut queue.slots[slot_idx], handler, Some(rt));
         }
         return true;
     }
     if slot_idx >= queue.slots.len() {
         return true;
     }
+    // Previous COMMIT_AND_FETCH succeeded (cqe.res >= 0): clear any armed rollback.
+    queue.slots[slot_idx].pending_rollback = None;
 
     let (in_hdr, commit_id, payload_sz) = {
         let slot = &queue.slots[slot_idx];
@@ -1802,6 +1943,7 @@ fn handle_uring_cqe<H: FuseHandler + 'static>(
         handler,
         metrics,
         sync_reply_buf,
+        Some(rt),
     ) {
         let sqe = queue.slots[slot_idx].make_sqe(
             FUSE_IO_URING_CMD_COMMIT_AND_FETCH,
@@ -1810,6 +1952,7 @@ fn handle_uring_cqe<H: FuseHandler + 'static>(
             slot_idx,
         );
         if queue.ring.push_sqe_flushing(sqe, pending_submit).is_err() {
+            rollback_slot_if_armed(&mut queue.slots[slot_idx], handler, Some(rt));
             *dev_dead = true;
             return false;
         }
@@ -2313,7 +2456,15 @@ mod tests {
                 total_extlen: 0,
                 padding: 0,
             };
-            try_dispatch_uring_sync_slot(slot, hdr, payload.len(), &handler, &metrics, reply_buf)
+            try_dispatch_uring_sync_slot(
+                slot,
+                hdr,
+                payload.len(),
+                &handler,
+                &metrics,
+                reply_buf,
+                None,
+            )
         };
 
         let read_out = |slot: &UringEntrySlot| -> (FuseOutHeader, Vec<u8>) {
@@ -2538,5 +2689,262 @@ mod tests {
         // Dropping sibling worker 1's guard must immediately satisfy the destroy barrier.
         drop(g1);
         assert!(coord.wait_all_drained(Duration::from_millis(200)));
+    }
+
+    #[tokio::test]
+    async fn f_p1_19_uring_slot_preserves_and_executes_sync_rollback_on_enoent() {
+        use super::super::abi::{
+            FuseAttr, FuseEntryOut, FuseOpenIn, FuseOpenOut, FUSE_LOOKUP, FUSE_OPEN, FUSE_OPENDIR,
+        };
+        use super::super::dev_fuse::BoxFuture;
+        use std::sync::atomic::AtomicU64;
+
+        struct RollbackMockHandler {
+            forgets: Mutex<Vec<(u64, u64)>>,
+            sync_releases: Mutex<Vec<u64>>,
+            async_releases: Mutex<Vec<u64>>,
+            sync_releasedirs: Mutex<Vec<u64>>,
+            allow_sync_release: AtomicBool,
+            next_fh: AtomicU64,
+        }
+
+        impl FuseHandler for RollbackMockHandler {
+            fn try_lookup_sync(
+                &self,
+                _ctx: RequestContext,
+                _name: &[u8],
+            ) -> Option<std::result::Result<FuseEntryOut, i32>> {
+                Some(Ok(FuseEntryOut {
+                    nodeid: 505,
+                    attr: FuseAttr {
+                        ino: 505,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }))
+            }
+            fn try_open_sync(
+                &self,
+                _ctx: RequestContext,
+                _req: FuseOpenIn,
+            ) -> Option<std::result::Result<FuseOpenOut, i32>> {
+                let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+                Some(Ok(FuseOpenOut {
+                    fh,
+                    open_flags: 0,
+                    backing_id: 0,
+                }))
+            }
+            fn try_opendir_sync(
+                &self,
+                _ctx: RequestContext,
+                _req: FuseOpenIn,
+            ) -> Option<std::result::Result<FuseOpenOut, i32>> {
+                let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+                Some(Ok(FuseOpenOut {
+                    fh,
+                    open_flags: 0,
+                    backing_id: 0,
+                }))
+            }
+            fn try_release_sync(
+                &self,
+                _ctx: RequestContext,
+                req: FuseReleaseIn,
+            ) -> Option<std::result::Result<(), i32>> {
+                if self.allow_sync_release.load(Ordering::Acquire) {
+                    self.sync_releases.lock().unwrap().push(req.fh);
+                    Some(Ok(()))
+                } else {
+                    None
+                }
+            }
+            fn release(
+                &self,
+                _ctx: RequestContext,
+                req: FuseReleaseIn,
+            ) -> BoxFuture<'_, std::result::Result<(), i32>> {
+                self.async_releases.lock().unwrap().push(req.fh);
+                Box::pin(async { Ok(()) })
+            }
+            fn try_releasedir_sync(
+                &self,
+                _ctx: RequestContext,
+                req: FuseReleaseIn,
+            ) -> Option<std::result::Result<(), i32>> {
+                self.sync_releasedirs.lock().unwrap().push(req.fh);
+                Some(Ok(()))
+            }
+            fn forget(&self, nodeid: u64, nlookup: u64) {
+                self.forgets.lock().unwrap().push((nodeid, nlookup));
+            }
+        }
+
+        let handler = Arc::new(RollbackMockHandler {
+            forgets: Mutex::new(Vec::new()),
+            sync_releases: Mutex::new(Vec::new()),
+            async_releases: Mutex::new(Vec::new()),
+            sync_releasedirs: Mutex::new(Vec::new()),
+            allow_sync_release: AtomicBool::new(true),
+            next_fh: AtomicU64::new(100),
+        });
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let rt = tokio::runtime::Handle::current();
+        let mut slot = UringEntrySlot::new(1024);
+        let mut reply_buf = Vec::new();
+
+        // 1. Inline FUSE_LOOKUP arms `PendingRollback::Lookup { nodeid: 505 }`.
+        slot.header.op_in.fill(0);
+        slot.payload[..5].copy_from_slice(b"file\0");
+        slot.header.ring_ent_in_out.commit_id = 42;
+        let lookup_hdr = FuseInHeader {
+            len: (size_of::<FuseInHeader>() + 5) as u32,
+            opcode: FUSE_LOOKUP,
+            unique: 1,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        };
+        assert!(try_dispatch_uring_sync_slot(
+            &mut slot,
+            lookup_hdr,
+            5,
+            &handler,
+            &metrics,
+            &mut reply_buf,
+            Some(&rt),
+        ));
+        assert!(slot.pending_rollback.is_some());
+
+        // `-EINTR` retry of COMMIT_AND_FETCH must PRESERVE `pending_rollback` without invoking forget!
+        let sqe_retry =
+            rearm_slot_on_recoverable_cqe(&mut slot, 0, 0, libc::EINTR, &handler, Some(&rt));
+        assert_eq!(sqe_retry.cmd_op, FUSE_IO_URING_CMD_COMMIT_AND_FETCH);
+        assert!(slot.pending_rollback.is_some());
+        assert!(handler.forgets.lock().unwrap().is_empty());
+
+        // `-ENOENT` must execute `forget(505, 1)`, clear `pending_rollback`, and re-arm REGISTER!
+        let sqe_abort =
+            rearm_slot_on_recoverable_cqe(&mut slot, 0, 0, libc::ENOENT, &handler, Some(&rt));
+        assert_eq!(sqe_abort.cmd_op, FUSE_IO_URING_CMD_REGISTER);
+        assert!(slot.pending_rollback.is_none());
+        assert_eq!(*handler.forgets.lock().unwrap(), vec![(505, 1)]);
+
+        // 2. Inline FUSE_OPEN + `-ENOENT` invokes `try_release_sync` (and falls back to async `release`).
+        let open_in = FuseOpenIn {
+            flags: libc::O_RDONLY as u32,
+            open_flags: 0,
+        };
+        let open_bytes = struct_as_bytes(&open_in);
+        slot.header.op_in.fill(0);
+        slot.header.op_in[..open_bytes.len()].copy_from_slice(open_bytes);
+        slot.header.ring_ent_in_out.commit_id = 43;
+        let open_hdr = FuseInHeader {
+            len: (size_of::<FuseInHeader>() + open_bytes.len()) as u32,
+            opcode: FUSE_OPEN,
+            unique: 2,
+            nodeid: 505,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        };
+        assert!(try_dispatch_uring_sync_slot(
+            &mut slot,
+            open_hdr,
+            0,
+            &handler,
+            &metrics,
+            &mut reply_buf,
+            Some(&rt),
+        ));
+        let _ = rearm_slot_on_recoverable_cqe(&mut slot, 0, 0, libc::ENOENT, &handler, Some(&rt));
+        assert_eq!(*handler.sync_releases.lock().unwrap(), vec![100]);
+
+        // Async fallback when `try_release_sync` returns None.
+        handler.allow_sync_release.store(false, Ordering::Release);
+        slot.header.ring_ent_in_out.commit_id = 44;
+        assert!(try_dispatch_uring_sync_slot(
+            &mut slot,
+            open_hdr,
+            0,
+            &handler,
+            &metrics,
+            &mut reply_buf,
+            Some(&rt),
+        ));
+        let _ = rearm_slot_on_recoverable_cqe(&mut slot, 0, 0, libc::ENOENT, &handler, Some(&rt));
+        for _ in 0..50 {
+            if !handler.async_releases.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*handler.async_releases.lock().unwrap(), vec![101]);
+
+        // 3. Inline FUSE_OPENDIR + `-ENOENT` invokes `try_releasedir_sync`.
+        slot.header.ring_ent_in_out.commit_id = 45;
+        let opendir_hdr = FuseInHeader {
+            opcode: FUSE_OPENDIR,
+            unique: 3,
+            ..open_hdr
+        };
+        assert!(try_dispatch_uring_sync_slot(
+            &mut slot,
+            opendir_hdr,
+            0,
+            &handler,
+            &metrics,
+            &mut reply_buf,
+            Some(&rt),
+        ));
+        let _ = rearm_slot_on_recoverable_cqe(&mut slot, 0, 0, libc::ENOENT, &handler, Some(&rt));
+        assert_eq!(*handler.sync_releasedirs.lock().unwrap(), vec![102]);
+
+        // 4. Oversized inline reply (`-EIO` truncation) MUST execute SyncRollback immediately!
+        handler.forgets.lock().unwrap().clear();
+        let mut tiny_slot = UringEntrySlot::new(8); // smaller than FuseEntryOut
+        tiny_slot.payload[..5].copy_from_slice(b"file\0");
+        assert!(try_dispatch_uring_sync_slot(
+            &mut tiny_slot,
+            lookup_hdr,
+            5,
+            &handler,
+            &metrics,
+            &mut reply_buf,
+            Some(&rt),
+        ));
+        let out_hdr: FuseOutHeader = unsafe {
+            ptr::read_unaligned(tiny_slot.header.in_out.as_ptr().cast::<FuseOutHeader>())
+        };
+        assert_eq!(out_hdr.error, -libc::EIO);
+        assert!(tiny_slot.pending_rollback.is_none());
+        assert_eq!(
+            *handler.forgets.lock().unwrap(),
+            vec![(505, 1)],
+            "F-P1-19: oversized inline reply (-EIO) must immediately execute SyncRollback"
+        );
+
+        // 5. `rollback_slot_if_armed` (push_sqe_flushing Err / unexpected negative CQE) rolls back cleanly.
+        handler.forgets.lock().unwrap().clear();
+        slot.header.op_in.fill(0);
+        slot.payload[..5].copy_from_slice(b"file\0");
+        assert!(try_dispatch_uring_sync_slot(
+            &mut slot,
+            lookup_hdr,
+            5,
+            &handler,
+            &metrics,
+            &mut reply_buf,
+            Some(&rt),
+        ));
+        assert!(slot.pending_rollback.is_some());
+        rollback_slot_if_armed(&mut slot, &handler, Some(&rt));
+        assert!(slot.pending_rollback.is_none());
+        assert_eq!(*handler.forgets.lock().unwrap(), vec![(505, 1)]);
     }
 }

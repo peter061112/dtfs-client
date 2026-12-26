@@ -15,7 +15,8 @@
 //! streams over one internal h2 connection.
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use bytes::Bytes;
 use http::{Request, Response, Version};
@@ -25,9 +26,16 @@ use tokio::net::{UnixListener, UnixStream};
 /// endpoint, so private internal sockets must never live there.
 pub const KUBELET_PLUGINS_REGISTRY: &str = "/var/lib/kubelet/plugins_registry";
 pub const KUBELET_PLUGINS_DIR: &str = "/var/lib/kubelet/plugins";
+pub const ALT_KUBELET_PLUGINS_REGISTRY: &str = "/data/kubelet/plugins_registry";
+pub const ALT_KUBELET_PLUGINS_DIR: &str = "/data/kubelet/plugins";
 
 pub fn ensure_not_watched(path: &Path) -> Result<(), String> {
-    for watched in [KUBELET_PLUGINS_REGISTRY, KUBELET_PLUGINS_DIR] {
+    for watched in [
+        KUBELET_PLUGINS_REGISTRY,
+        KUBELET_PLUGINS_DIR,
+        ALT_KUBELET_PLUGINS_REGISTRY,
+        ALT_KUBELET_PLUGINS_DIR,
+    ] {
         let watched = Path::new(watched);
         if path == watched || path.starts_with(watched) {
             return Err(format!(
@@ -35,6 +43,35 @@ pub fn ensure_not_watched(path: &Path) -> Result<(), String> {
                 path.display(),
                 watched.display()
             ));
+        }
+    }
+    // Also reject parent-directory traversal (`..`) and custom kubelet root layouts
+    // (e.g. `<custom-root>/kubelet/plugins_registry` or `<custom-root>/kubelet/plugins`)
+    // using exact path-component matching so sibling directories like
+    // `plugins_registry_extra` remain allowed while traversal cannot bypass the guard.
+    let mut prev_normal: Option<&std::ffi::OsStr> = None;
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(format!(
+                    "internal socket {} must not contain parent-directory traversal ('..')",
+                    path.display()
+                ));
+            }
+            Component::Normal(name) => {
+                if name == "plugins_registry"
+                    || (name == "plugins" && prev_normal == Some(std::ffi::OsStr::new("kubelet")))
+                {
+                    return Err(format!(
+                        "internal socket {} must not live under kubelet's watched directory",
+                        path.display()
+                    ));
+                }
+                prev_normal = Some(name);
+            }
+            _ => {
+                prev_normal = None;
+            }
         }
     }
     Ok(())
@@ -166,10 +203,27 @@ pub async fn serve_proxy(
     Ok(())
 }
 
+fn is_benign_disconnect(err: &h2::Error) -> bool {
+    if err.reason() == Some(h2::Reason::NO_ERROR) {
+        return true;
+    }
+    err.get_io().is_some_and(|io_err| {
+        matches!(
+            io_err.kind(),
+            ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+        )
+    })
+}
+
 async fn handle_connection(stream: UnixStream, internal: PathBuf) -> Result<(), String> {
-    let mut server = h2::server::handshake(stream)
-        .await
-        .map_err(|e| format!("h2 server handshake: {e}"))?;
+    let mut server = match h2::server::handshake(stream).await {
+        Ok(server) => server,
+        Err(e) if is_benign_disconnect(&e) => return Ok(()),
+        Err(e) => return Err(format!("h2 server handshake: {e}")),
+    };
     let upstream = UnixStream::connect(&internal)
         .await
         .map_err(|e| format!("connect internal UDS {}: {e}", internal.display()))?;
@@ -180,7 +234,11 @@ async fn handle_connection(stream: UnixStream, internal: PathBuf) -> Result<(), 
         let _ = connection.await;
     });
     while let Some(request) = server.accept().await {
-        let (request, respond) = request.map_err(|e| format!("h2 accept: {e}"))?;
+        let (request, respond) = match request {
+            Ok(pair) => pair,
+            Err(e) if is_benign_disconnect(&e) => return Ok(()),
+            Err(e) => return Err(format!("h2 accept: {e}")),
+        };
         let client = client.clone();
         tokio::spawn(async move {
             if let Err(error) = forward(client, request, respond).await {
@@ -192,7 +250,7 @@ async fn handle_connection(stream: UnixStream, internal: PathBuf) -> Result<(), 
 }
 
 async fn forward(
-    mut client: h2::client::SendRequest<Bytes>,
+    client: h2::client::SendRequest<Bytes>,
     request: Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
 ) -> Result<(), String> {
@@ -220,11 +278,18 @@ async fn forward(
     let outbound = builder
         .body(())
         .map_err(|e| format!("build upstream request: {e}"))?;
+    let mut client = client
+        .ready()
+        .await
+        .map_err(|e| format!("upstream client ready: {e}"))?;
+    let req_eos = body.is_end_stream();
     let (response_future, mut upstream_body) = client
-        .send_request(outbound, false)
+        .send_request(outbound, req_eos)
         .map_err(|e| format!("send upstream request: {e}"))?;
 
-    pump_request(&mut body, &mut upstream_body).await?;
+    if !req_eos {
+        pump_request(&mut body, &mut upstream_body).await?;
+    }
 
     let response = response_future
         .await
@@ -255,6 +320,36 @@ async fn forward(
     pump_response(&mut body, &mut downstream_body).await
 }
 
+async fn send_chunk_flow_controlled(
+    sink: &mut h2::SendStream<Bytes>,
+    mut buf: Bytes,
+    end_of_stream: bool,
+    err_ctx: &str,
+) -> Result<(), String> {
+    if buf.is_empty() {
+        if end_of_stream {
+            sink.send_data(buf, true)
+                .map_err(|e| format!("{err_ctx}: {e}"))?;
+        }
+        return Ok(());
+    }
+    while !buf.is_empty() {
+        sink.reserve_capacity(buf.len());
+        let cap = match std::future::poll_fn(|cx| sink.poll_capacity(cx)).await {
+            Some(Ok(n)) if n > 0 => n,
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => return Err(format!("{err_ctx}: {e}")),
+            None => return Err(format!("{err_ctx}: stream closed before sending data")),
+        };
+        let to_send = buf.len().min(cap);
+        let piece = buf.split_to(to_send);
+        let is_last = end_of_stream && buf.is_empty();
+        sink.send_data(piece, is_last)
+            .map_err(|e| format!("{err_ctx}: {e}"))?;
+    }
+    Ok(())
+}
+
 async fn pump_request(
     body: &mut h2::RecvStream,
     upstream: &mut h2::SendStream<Bytes>,
@@ -262,10 +357,12 @@ async fn pump_request(
     let mut pending: Option<Bytes> = None;
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(|e| format!("read request body: {e}"))?;
+        let chunk_len = chunk.len();
         if let Some(previous) = pending.replace(chunk) {
-            upstream
-                .send_data(previous, false)
-                .map_err(|e| format!("forward request data: {e}"))?;
+            send_chunk_flow_controlled(upstream, previous, false, "forward request data").await?;
+        }
+        if chunk_len > 0 {
+            let _ = body.flow_control().release_capacity(chunk_len);
         }
     }
     match body
@@ -275,18 +372,21 @@ async fn pump_request(
     {
         Some(trailers) => {
             if let Some(previous) = pending.take() {
-                upstream
-                    .send_data(previous, false)
-                    .map_err(|e| format!("forward request data: {e}"))?;
+                send_chunk_flow_controlled(upstream, previous, false, "forward request data")
+                    .await?;
             }
             upstream
                 .send_trailers(trailers)
                 .map_err(|e| format!("forward request trailers: {e}"))?;
         }
         None => {
-            upstream
-                .send_data(pending.unwrap_or_default(), true)
-                .map_err(|e| format!("finish request stream: {e}"))?;
+            send_chunk_flow_controlled(
+                upstream,
+                pending.unwrap_or_default(),
+                true,
+                "finish request stream",
+            )
+            .await?;
         }
     }
     Ok(())
@@ -299,10 +399,13 @@ async fn pump_response(
     let mut pending: Option<Bytes> = None;
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(|e| format!("read response body: {e}"))?;
+        let chunk_len = chunk.len();
         if let Some(previous) = pending.replace(chunk) {
-            downstream
-                .send_data(previous, false)
-                .map_err(|e| format!("forward response data: {e}"))?;
+            send_chunk_flow_controlled(downstream, previous, false, "forward response data")
+                .await?;
+        }
+        if chunk_len > 0 {
+            let _ = body.flow_control().release_capacity(chunk_len);
         }
     }
     match body
@@ -312,18 +415,21 @@ async fn pump_response(
     {
         Some(trailers) => {
             if let Some(previous) = pending.take() {
-                downstream
-                    .send_data(previous, false)
-                    .map_err(|e| format!("forward response data: {e}"))?;
+                send_chunk_flow_controlled(downstream, previous, false, "forward response data")
+                    .await?;
             }
             downstream
                 .send_trailers(trailers)
                 .map_err(|e| format!("forward response trailers: {e}"))?;
         }
         None => {
-            downstream
-                .send_data(pending.unwrap_or_default(), true)
-                .map_err(|e| format!("finish response stream: {e}"))?;
+            send_chunk_flow_controlled(
+                downstream,
+                pending.unwrap_or_default(),
+                true,
+                "finish response stream",
+            )
+            .await?;
         }
     }
     Ok(())
@@ -487,6 +593,12 @@ mod tests {
             "/var/lib/kubelet/plugins_registry/internal/csi.sock",
             "/var/lib/kubelet/plugins/dtfs/internal/csi.sock",
             "/var/lib/kubelet/plugins_registry",
+            "/data/kubelet/plugins_registry/internal/csi.sock",
+            "/data/kubelet/plugins/dtfs/internal/csi.sock",
+            "/mnt/custom/kubelet/plugins_registry/csi.sock",
+            "/mnt/custom/kubelet/plugins/csi.dtfs.io/csi.sock",
+            "/var/lib/kubelet/tmp/../plugins/csi.sock",
+            "/run/dtfs/../var/lib/kubelet/plugins_registry/csi.sock",
         ] {
             assert!(
                 ensure_not_watched(Path::new(watched)).is_err(),
@@ -608,6 +720,170 @@ mod tests {
             "a trailers-only response must end on the headers frame (the pre-fix              proxy appended an empty DATA frame and dropped the status)"
         );
         assert!(body.data().await.is_none(), "no body frame expected");
+
+        proxy_task.abort();
+        upstream_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn f_p0_11_persistent_h2_proxy_streams_over_256kib_without_stall_and_handles_clean_eof() {
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-udsguard-flowctrl-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let internal = root.join("internal.sock");
+        let public = root.join("public.sock");
+
+        // Upstream echo server with proper flow control and gRPC trailers.
+        let upstream = tokio::net::UnixListener::bind(&internal).unwrap();
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = upstream.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok((request, mut respond))) = conn.accept().await {
+                        tokio::spawn(async move {
+                            let (_parts, mut req_body) = request.into_parts();
+                            let mut collected = Vec::new();
+                            while let Some(Ok(chunk)) = req_body.data().await {
+                                let n = chunk.len();
+                                collected.extend_from_slice(&chunk);
+                                if n > 0 {
+                                    let _ = req_body.flow_control().release_capacity(n);
+                                }
+                            }
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(resp, false) else {
+                                return;
+                            };
+                            let _ = send_chunk_flow_controlled(
+                                &mut send,
+                                Bytes::from(collected),
+                                false,
+                                "test echo",
+                            )
+                            .await;
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                            let _ = send.send_trailers(trailers);
+                        });
+                    }
+                });
+            }
+        });
+
+        let proxy_task = tokio::spawn(serve_proxy(public.clone(), internal.clone(), 0o600, async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }));
+        for _ in 0..200 {
+            if tokio::net::UnixStream::connect(&public).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Single persistent HTTP/2 connection carrying > 256 KiB cumulative multi-stream traffic
+        // (12 x 24 KiB concurrent/pipelined streams + 1 x 96 KiB single stream = 384 KiB each way).
+        let stream = tokio::net::UnixStream::connect(&public).await.unwrap();
+        let (client, connection) = h2::client::handshake(stream).await.unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let send_one = |client: h2::client::SendRequest<Bytes>, payload: Vec<u8>| async move {
+            let mut client = client.ready().await.expect("client ready");
+            let req = http::Request::builder()
+                .method("POST")
+                .uri("http://localhost/csi.v1.Node/NodeStageVolume")
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let (resp_fut, mut send_stream) = client.send_request(req, false).unwrap();
+            send_chunk_flow_controlled(
+                &mut send_stream,
+                Bytes::from(payload.clone()),
+                true,
+                "client send",
+            )
+            .await
+            .unwrap();
+            let resp = resp_fut.await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            let (_parts, mut recv) = resp.into_parts();
+            let mut out = Vec::with_capacity(payload.len());
+            while let Some(chunk) = recv.data().await {
+                let chunk = chunk.unwrap();
+                let n = chunk.len();
+                out.extend_from_slice(&chunk);
+                if n > 0 {
+                    let _ = recv.flow_control().release_capacity(n);
+                }
+            }
+            let trailers = recv.trailers().await.unwrap().expect("grpc trailers");
+            assert_eq!(
+                trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+                Some("0")
+            );
+            assert_eq!(out, payload);
+        };
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut futs = Vec::new();
+            for i in 0u8..12 {
+                let payload = vec![i.wrapping_add(1); 24 * 1024];
+                futs.push(send_one(client.clone(), payload));
+            }
+            for fut in futs {
+                fut.await;
+            }
+            // Single stream > 64 KiB (96 KiB) after 288 KiB already transferred on the same conn.
+            send_one(client.clone(), vec![0x5Au8; 96 * 1024]).await;
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "F-P0-11: > 256 KiB cumulative multi-stream traffic over one H2 UDS conn must not stall"
+        );
+
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn_task).await;
+
+        // Verify benign peer disconnects (probe drop before h2 preface + abrupt drop after idle)
+        // return Ok(()) from `handle_connection` instead of spamming broken-pipe errors.
+        let (peer_a, peer_b) = tokio::net::UnixStream::pair().unwrap();
+        drop(peer_b);
+        assert!(
+            handle_connection(peer_a, internal.clone()).await.is_ok(),
+            "F-P0-11: immediate peer EOF before h2 preface must return Ok(()) quietly"
+        );
+
+        let (peer_a, peer_b) = tokio::net::UnixStream::pair().unwrap();
+        let h_task = tokio::spawn(handle_connection(peer_a, internal.clone()));
+        let (c2, conn2) = h2::client::handshake(peer_b).await.unwrap();
+        let conn2_task = tokio::spawn(async move {
+            let _ = conn2.await;
+        });
+        send_one(c2, vec![0x33u8; 4096]).await;
+        conn2_task.abort();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), h_task)
+            .await
+            .expect("handle_connection exits on peer disconnect")
+            .unwrap();
+        assert!(
+            res.is_ok(),
+            "F-P0-11: idle peer disconnect must return Ok(()), got {res:?}"
+        );
 
         proxy_task.abort();
         upstream_task.abort();

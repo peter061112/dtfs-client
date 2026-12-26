@@ -318,6 +318,31 @@ impl DirectDataPlane {
         }
     }
 
+    /// Invalidate `fresh_inodes` (`known_zero_from`) and `ReadPlanCache` for cold/forgotten
+    /// inodes (`F-P0-10`):
+    /// - `Embedded`: always calls `eng.invalidate(ino)` unconditionally (O(1) sharded, 0 RPCs).
+    /// - `ExternalClientd`: sends `BARRIER_INVALIDATE` ONLY if `ino` was locally truncated or
+    ///   written (zero DTF1 RPC overhead for clean read-only inodes; re-tracks on transient error).
+    pub fn invalidate_cold_or_forgotten(&self, ino: u64) {
+        match self {
+            Self::Embedded(eng) => eng.invalidate(ino),
+            Self::External(cli) => {
+                if cli.take_known_zero_inode(ino) {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let cli = Arc::clone(cli);
+                        handle.spawn(async move {
+                            if cli.invalidate(ino).await.is_err() {
+                                cli.record_known_zero_inode(ino);
+                            }
+                        });
+                    } else {
+                        cli.record_known_zero_inode(ino);
+                    }
+                }
+            }
+        }
+    }
+
     /// Async variant of [`Self::invalidate`] that awaits completion in `External` mode.
     pub async fn invalidate_async(&self, ino: u64) -> Result<()> {
         match self {
